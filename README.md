@@ -40,3 +40,15 @@ So kommt eine neue Version aufs Display:
 - `Tank_Sender/` – Sketch für den Sender am Tank (Board „ESP32 Dev Module“). Der Sender sucht den Funkkanal selbst und kann nicht aus der Ferne aktualisiert werden.
 - `firmware/` – fertige Datei für das Update aus der Ferne
 - `version.txt` – aktuelle Versionsnummer
+
+## Seiten (ab Version 14)
+Füllstand · Verlauf · Wetter · Zufluss (Regen vom Dach 180 m², 50 % kommen an) · Statistik · Einstellungen.
+
+## Export und Neustart des Verlaufs
+- Einstellungen → **Export**: QR-Code mit dem Handy scannen, lädt `export.csv` (Tageswerte und 3-Stunden-Verlauf).
+  Im Browser geht auch `http://tankanzeige.local/export.csv`.
+- Einstellungen → **Löschen** (zweimal tippen): Verlauf und Tageswerte auf null. WLAN, Ort und Protokoll bleiben.
+
+## Updates
+Neue Firmware nach `firmware/CYD_Tankanzeige.bin` legen und die Zahl in `version.txt` erhöhen.
+Das Display prüft 1 Minute nach dem Start und dann alle 24 Stunden.
