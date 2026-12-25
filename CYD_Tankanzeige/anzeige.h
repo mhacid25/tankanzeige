@@ -51,16 +51,20 @@ Leinwand *gfx = &lw;
 const int HIST_MAX = 56;                              // 7 Tage, alle 3 Stunden
 const unsigned long HIST_INTERVALL_MS = 10800000UL;
 const int TAGE_MAX = 400;
-const int SEITEN = 5;
-enum { S_FUELL = 0, S_VERLAUF, S_STATISTIK, S_WETTER, S_INFO };  // S_INFO = Einstellungen
+const int SEITEN = 6;
+enum { S_FUELL = 0, S_VERLAUF, S_WETTER, S_ZUFLUSS, S_STATISTIK, S_INFO };  // S_INFO = Einstellungen
 
 const float ABSTAND_LEER_CM = 100.0;
 const float ABSTAND_VOLL_CM = 25.0;
 const float TANK_LITER = 1000.0;
+// Regen vom Dach: 12 m x 15 m = 180 m². 1 mm Regen = 1 Liter je m².
+// Nicht alles kommt an (Verdunstung, Spritzer, Filter, Überlauf der Rinne): wir rechnen mit 50 %.
+const float DACH_M2 = 12.0 * 15.0;
+const float DACH_FAKTOR = 0.5;
 
 uint16_t cBg, cKarte, cText, cText2, cSpur, cBlau, cOrange, cRot, cGruen, cGelb, cWeiss;
-bool dunkel = true;
-int modus = 0;  // 0 Auto, 1 Hell, 2 Dunkel
+bool dunkel = false;
+int modus = 1;  // 0 Auto, 1 Hell, 2 Dunkel (Standard: Hell)
 float lichtGlatt = -1;
 
 int seite = 0;
@@ -89,7 +93,8 @@ bool wlanVerbunden = false;
 char ipText[20] = "";
 char setupPass[16] = "";
 char updateText[40] = "noch nicht geprüft";
-bool infoBestaetigen = false;
+int infoBestaetigen = 0;    // 0 nichts, 1 WLAN-Knopf, 2 Verlauf-Knopf: "nochmal tippen"
+bool exportZeigen = false;   // Export-Knopf angetippt: QR-Code zur CSV-Datei zeigen
 bool protokollVoll = false;   // Protokoll-Kachel angetippt: ganze Liste zeigen
 char meldung1[40] = "", meldung2[48] = "";  // grosse Meldung (z. B. beim Update)
 int verbindeZustand = 0;      // 0 nichts, 1 verbinde gerade, 2 Fehler, 3 geklappt
@@ -105,6 +110,7 @@ extern const char *SETUP_WLAN;
 
 bool istFehlerZeile(const char *l);
 void textGekuerzt(int x, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg);
+void textRechtsGekuerzt(int xr, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg);
 
 // ---------------- Rechnen ----------------
 float prozentVon(float cm) {
@@ -229,6 +235,9 @@ int textBreite(const AAFont &f, const char *s) {
   return w;
 }
 
+#ifdef HOST
+bool ueberlauf = false;
+#endif
 // y ist die Grundlinie (wie bei normaler Schrift)
 int text(int x, int y, const AAFont &f, uint16_t farbe, const char *s, uint16_t bg) {
   while (*s) {
@@ -244,6 +253,9 @@ int text(int x, int y, const AAFont &f, uint16_t farbe, const char *s, uint16_t 
         zeichenPuffer[i] = mische(farbe, bg, a * 17);
       }
       gfx->draw16bitRGBBitmap(x + g->xo, y + g->yo, zeichenPuffer, g->w, g->h);
+#ifdef HOST
+      if (x + g->xo < 18 || x + g->xo + g->w > 302 || y + g->yo + g->h > 216) ueberlauf = true;
+#endif
     }
     x += g->adv;
   }
@@ -295,16 +307,95 @@ void kreis(int cx, int cy, float r, uint16_t farbe, uint16_t bg) {
 }
 
 // ---------------- Rahmen der Seiten ----------------
+const int R_KARTE = 20;   // Rundung der Karten
+
 void zeichnePunkte() {
-  int x0 = 160 - (SEITEN - 1) * 6;
-  gfx->fillRect(x0 - 8, 226, (SEITEN - 1) * 12 + 16, 12, cBg);
-  for (int i = 0; i < SEITEN; i++) kreis(x0 + i * 12, 232, 3.2f, i == seite ? cText : cSpur, cBg);
+  int x0 = 160 - (SEITEN - 1) * 7;
+  gfx->fillRect(x0 - 8, 225, (SEITEN - 1) * 14 + 16, 14, cBg);
+  for (int i = 0; i < SEITEN; i++) kreis(x0 + i * 14, 232, i == seite ? 3.6f : 2.8f, i == seite ? cText : cSpur, cBg);
 }
 
 void karteMitTitel(const char *titel) {
   gfx->fillScreen(cBg);
-  rundRechteck(10, 10, 300, 212, 18, cKarte, cBg);
-  text(24, 38, F_MITTEL, cText, titel);
+  rundRechteck(10, 10, 300, 212, R_KARTE, cKarte, cBg);
+  text(26, 40, F_MITTEL, cText, titel);
+}
+
+// Pille: oben auf bgOben, unten auf bgUnten geglaettet (fuer Balken in einer Spur)
+void pille(int x, int y, int w, int h, int r, uint16_t farbe, uint16_t bgOben, uint16_t bgUnten) {
+  if (w <= 0 || h <= 0) return;
+  if (r * 2 > w) r = w / 2;
+  if (r * 2 > h) r = h / 2;
+  for (int yy = y; yy < y + h; yy++) {
+    int oben = yy - y, unten = y + h - 1 - yy;
+    if (oben >= r && unten >= r) { gfx->drawFastHLine(x, yy, w, farbe); continue; }
+    int dy = oben < r ? oben : unten;
+    uint16_t bg = oben < r ? bgOben : bgUnten;
+    gfx->drawFastHLine(x + r, yy, w - 2 * r, farbe);
+    float cy = r - (dy + 0.5f);
+    for (int dx = 0; dx < r; dx++) {
+      float cx = r - (dx + 0.5f);
+      int a = (int)((r - sqrtf(cx * cx + cy * cy) + 0.5f) * 255);
+      if (a < 0) a = 0;
+      if (a > 255) a = 255;
+      uint16_t c = mische(farbe, bg, a);
+      gfx->drawPixel(x + dx, yy, c);
+      gfx->drawPixel(x + w - 1 - dx, yy, c);
+    }
+  }
+}
+
+// Weiche, dicke Linie (fuer die Pfeile in den Knoepfen)
+void linie(float x0, float y0, float x1, float y1, float dicke, uint16_t farbe, uint16_t bg) {
+  int xa = (int)fminf(x0, x1) - 3, xb = (int)fmaxf(x0, x1) + 3;
+  int ya = (int)fminf(y0, y1) - 3, yb = (int)fmaxf(y0, y1) + 3;
+  float vx = x1 - x0, vy = y1 - y0, l2 = vx * vx + vy * vy;
+  for (int y = ya; y <= yb; y++)
+    for (int x = xa; x <= xb; x++) {
+      float px = x + 0.5f - x0, py = y + 0.5f - y0;
+      float t = l2 > 0 ? (px * vx + py * vy) / l2 : 0;
+      if (t < 0) t = 0;
+      if (t > 1) t = 1;
+      float dx = px - t * vx, dy = py - t * vy;
+      float a = dicke / 2 + 0.5f - sqrtf(dx * dx + dy * dy);
+      if (a <= 0) continue;
+      uint16_t alt = gfx->getPixel(x, y);
+      gfx->drawPixel(x, y, mische(farbe, alt, a >= 1 ? 255 : (int)(a * 255)));
+    }
+}
+
+void pfeilKnopf(int x, int y, int w, int h, bool links) {
+  rundRechteck(x, y, w, h, h / 2, cSpur, cKarte);
+  float cx = x + w / 2.0f, cy = y + h / 2.0f, s = 6;
+  float sp = links ? cx - s / 2 : cx + s / 2, ende = links ? cx + s / 2 : cx - s / 2;
+  linie(ende, cy - s, sp, cy, 2.6f, cText, cSpur);
+  linie(sp, cy, ende, cy + s, 2.6f, cText, cSpur);
+}
+
+// Text kuerzen (mit "…"), damit er in maxB Pixel passt
+void kuerze(const AAFont &f, const char *s, int maxB, char *out, size_t n) {
+  snprintf(out, n, "%s", s);
+  if (textBreite(f, out) <= maxB) return;
+  char b[LOG_LEN + 8];
+  snprintf(b, sizeof(b), "%s", s);
+  int len = strlen(b);
+  while (len > 0) {
+    len--;
+    while (len > 0 && (b[len] & 0xC0) == 0x80) len--;  // nicht mitten in einem Umlaut schneiden
+    b[len] = 0;
+    snprintf(out, n, "%s…", b);
+    if (textBreite(f, out) <= maxB) return;
+  }
+}
+void textGekuerzt(int x, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg) {
+  char t[LOG_LEN + 8];
+  kuerze(f, s, maxB, t, sizeof(t));
+  text(x, y, f, farbe, t, bg);
+}
+void textRechtsGekuerzt(int xr, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg) {
+  char t[LOG_LEN + 8];
+  kuerze(f, s, maxB, t, sizeof(t));
+  textRechts(xr, y, f, farbe, t, bg);
 }
 
 // ---------------- QR-Code ----------------
@@ -313,7 +404,7 @@ int qrX = 0, qrY = 0, qrPunkt = 3;
 void qrMalen(esp_qrcode_handle_t q) {
   int n = esp_qrcode_get_size(q);
   int rand = 2 * qrPunkt;
-  rundRechteck(qrX, qrY, n * qrPunkt + 2 * rand, n * qrPunkt + 2 * rand, 6, cWeiss, cKarte);
+  rundRechteck(qrX, qrY, n * qrPunkt + 2 * rand, n * qrPunkt + 2 * rand, 10, cWeiss, cKarte);
   uint16_t schwarz = gfx->color565(0, 0, 0);
   for (int y = 0; y < n; y++)
     for (int x = 0; x < n; x++)
@@ -328,8 +419,8 @@ void zeichneQr(const char *inhalt, int x, int y, int punkt) {
 }
 #else
 void zeichneQr(const char *inhalt, int x, int y, int punkt) {  // Vorschau am PC: Platzhalter
-  int n = strlen(inhalt) > 32 ? 29 : 25;
-  rundRechteck(x, y, n * punkt + 4 * punkt, n * punkt + 4 * punkt, 6, cWeiss, cKarte);
+  int n = 29;
+  rundRechteck(x, y, n * punkt + 4 * punkt, n * punkt + 4 * punkt, 10, cWeiss, cKarte);
   for (int j = 0; j < n; j++)
     for (int i = 0; i < n; i++)
       if (((i * 7 + j * 13) ^ (i * j)) % 3 == 0 || (i < 7 && j < 7) || (i > n - 8 && j < 7) || (i < 7 && j > n - 8))
@@ -340,25 +431,27 @@ void zeichneQr(const char *inhalt, int x, int y, int punkt) {  // Vorschau am PC
 // =====================================================================
 //  Seite 1: Füllstand
 // =====================================================================
+const int TANK_X = 26, TANK_Y = 24, TANK_W = 88, TANK_H = 184, TANK_R = 30;   // Tank
+
 void zeichneTank(int p) {
-  rundRechteck(28, 24, 84, 184, 22, cSpur, cKarte);
-  int h = (int)(p * 184.0f / 100.0f + 0.5f);
+  rundRechteck(TANK_X, TANK_Y, TANK_W, TANK_H, TANK_R, cSpur, cKarte);
+  int h = (int)(p * (float)TANK_H / 100.0f + 0.5f);
   if (h < 1) return;
-  int oben = 24 + 184 - h;
+  int oben = TANK_Y + TANK_H - h;
   uint16_t f = farbeFuer(p);
-  rundRechteckAb(28, 24, 84, 184, 22, f, cKarte, oben);   // Wasser folgt der Tankform
-  if (oben > 24 + 22 && h > 3) gfx->drawFastHLine(30, oben, 80, mische(cWeiss, f, 110));  // Wasseroberflaeche
+  rundRechteckAb(TANK_X, TANK_Y, TANK_W, TANK_H, TANK_R, f, cKarte, oben);   // Wasser folgt der Tankform
+  if (oben > TANK_Y + TANK_R && h > 3) gfx->drawFastHLine(TANK_X + 2, oben, TANK_W - 4, mische(cWeiss, f, 110));  // Wasseroberflaeche
 }
 
 void zeichneStatus(int status) {
-  gfx->fillRect(150, 190, 150, 26, cKarte);
+  gfx->fillRect(152, 190, 148, 28, cKarte);
   uint16_t punkt = cGelb;
-  const char *t = "Warte auf Sensor…";
+  const char *t = "Warte…";
   if (status == 1) { punkt = cGruen; t = "Funk ok"; }
-  if (status == 2) { punkt = cRot; t = "Sensor: kein Echo"; }
+  if (status == 2) { punkt = cRot; t = "Kein Echo"; }
   if (status == 3) { punkt = cRot; t = "Funk weg"; }
-  kreis(160, 204, 4.5f, punkt, cKarte);
-  text(172, 209, F_KLEIN, cText, t);
+  kreis(162, 203, 5.0f, punkt, cKarte);
+  text(176, 209, F_KLEIN, cText, t);
 }
 
 void zeichneWerte(float cm) {
@@ -369,37 +462,37 @@ void zeichneWerte(float cm) {
   char z[24];
   zeichneTank(p);
 
-  rundRechteck(140, 10, 170, 124, 18, cKarte, cBg);
+  rundRechteck(140, 10, 170, 124, R_KARTE, cKarte, cBg);
   const char *lab = "Füllstand";
   uint16_t lc = cText2;
   if (p < 15) { lab = "Bald leer"; lc = cRot; }
   else if (p < 30) { lab = "Wird knapp"; lc = cOrange; }
-  text(154, 34, F_KLEIN, lc, lab);
+  text(156, 38, F_KLEIN, lc, lab);
   snprintf(z, sizeof(z), "%d", p);
-  int x = text(152, 88, F_GROSS, cText, z);
-  text(x + 2, 88, F_MITTEL, cText, "%");
+  int x = text(154, 95, F_GROSS, cText, z);
+  text(x + 3, 95, F_MITTEL, cText, "%");
   snprintf(z, sizeof(z), "%d Liter", literVon(p));
-  text(154, 118, F_MITTEL, farbeFuer(p), z);
+  text(156, 122, F_MITTEL, farbeFuer(p), z);
 
-  gfx->fillRect(150, 152, 150, 24, cKarte);
-  text(154, 170, F_KLEIN, cText2, "Abstand");
+  gfx->fillRect(152, 154, 148, 26, cKarte);
+  text(156, 173, F_KLEIN, cText2, "Abstand");
   snprintf(z, sizeof(z), "%d cm", cmI);
-  textRechts(296, 170, F_KLEIN, cText, z);
+  textRechts(294, 173, F_KLEIN, cText, z);
 }
 
 void zeichneSeiteFuell(int status) {
   gfx->fillScreen(cBg);
-  rundRechteck(10, 10, 120, 212, 18, cKarte, cBg);
-  rundRechteck(140, 10, 170, 124, 18, cKarte, cBg);
-  rundRechteck(140, 144, 170, 78, 18, cKarte, cBg);
-  gfx->drawFastHLine(154, 182, 142, cSpur);
+  rundRechteck(10, 10, 120, 212, R_KARTE, cKarte, cBg);
+  rundRechteck(140, 10, 170, 124, R_KARTE, cKarte, cBg);
+  rundRechteck(140, 144, 170, 78, R_KARTE, cKarte, cBg);
+  gfx->drawFastHLine(156, 184, 138, cSpur);
   letzterCm = -999;
   if (gutCm >= 0) zeichneWerte(gutCm);
   else {
-    rundRechteck(28, 24, 84, 184, 22, cSpur, cKarte);
-    text(154, 34, F_KLEIN, cText2, "Füllstand");
-    text(154, 88, F_GROSS, cText2, "–");
-    text(154, 170, F_KLEIN, cText2, "Abstand");
+    rundRechteck(TANK_X, TANK_Y, TANK_W, TANK_H, TANK_R, cSpur, cKarte);
+    text(156, 38, F_KLEIN, cText2, "Füllstand");
+    text(156, 95, F_GROSS, cText2, "–");
+    text(156, 173, F_KLEIN, cText2, "Abstand");
   }
   zeichneStatus(status);
   zeichnePunkte();
@@ -408,8 +501,8 @@ void zeichneSeiteFuell(int status) {
 // =====================================================================
 //  Seite 2: Verlauf als weiche Kurve
 // =====================================================================
-const int KW = 236, KH = 116;          // Größe des Diagramms
-const int KX = 56, KY = 54;            // Position auf dem Bildschirm
+const int KW = 234, KH = 112;          // Größe des Diagramms
+const int KX = 58, KY = 54;            // Position auf dem Bildschirm
 
 // Pixel im Diagramm mit dem vorhandenen Hintergrund mischen
 inline void kpMisch(int x, int y, uint16_t farbe, int a) {
@@ -420,6 +513,16 @@ inline void kpMisch(int x, int y, uint16_t farbe, int a) {
 
 float kurveY(int i) { return (KH - 6) - hist[i] * (KH - 12) / 100.0f; }  // Prozent -> Pixel
 
+float kurveBei(float f, int n) {  // weich (Catmull-Rom) zwischen den Messwerten
+  if (f < 0) f = 0;
+  int k = (int)f;
+  if (k > n - 2) k = n - 2;
+  float t = f - k;
+  float p0 = kurveY(k > 0 ? k - 1 : k), p1 = kurveY(k), p2 = kurveY(k + 1), p3 = kurveY(k + 2 < n ? k + 2 : k + 1);
+  float t2 = t * t, t3 = t2 * t;
+  return 0.5f * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+}
+
 void zeichneVerlauf() {
   karteMitTitel("Verlauf");
   char z[64];
@@ -427,18 +530,18 @@ void zeichneVerlauf() {
   if (n > 0) {
     int jetzt = hist[n - 1];
     snprintf(z, sizeof(z), "jetzt %d %%", jetzt);
-    textRechts(296, 36, F_KLEIN, farbeFuer(jetzt), z);
+    textRechts(294, 39, F_KLEIN, farbeFuer(jetzt), z);
   }
 
-  // 1. Hintergrund und Hilfslinien
+  // 1. Hintergrund und Hilfslinien (fein gepunktet)
   gfx->fillRect(KX, KY, KW, KH, cKarte);
   const int stufen[3] = { 100, 50, 0 };
   for (int s = 0; s < 3; s++) {
     int y = (int)((KH - 6) - stufen[s] * (KH - 12) / 100.0f + 0.5f);
-    for (int x = 0; x < KW; x += 4) { kpMisch(x, y, cSpur, 255); kpMisch(x + 1, y, cSpur, 255); }
+    for (int x = 0; x < KW; x += 5) { kpMisch(x, y, cSpur, 255); kpMisch(x + 1, y, cSpur, 150); }
   }
 
-  // 2. Tagesgrenzen (fein gepunktet)
+  // 2. Tagesgrenzen
   float sx = (KW - 10) / (float)(HIST_MAX - 1);
   int tagAnSlot[HIST_MAX];
   time_t jetztT = time(nullptr);
@@ -454,7 +557,7 @@ void zeichneVerlauf() {
   for (int s = 1; s < HIST_MAX; s++)
     if (tagAnSlot[s] != tagAnSlot[s - 1]) {
       int x = (int)(4 + (s - 0.5f) * sx);
-      for (int y = 2; y < KH - 4; y += 3) kpMisch(x, y, cSpur, 200);
+      for (int y = 2; y < KH - 4; y += 4) kpMisch(x, y, cSpur, 180);
     }
 
   // 3. Fläche unter der Kurve und die Kurve selbst
@@ -463,37 +566,19 @@ void zeichneVerlauf() {
     int i0 = HIST_MAX - n;  // erster belegter Platz
     float xa = 4 + i0 * sx, xb = 4 + (HIST_MAX - 1) * sx;
     for (int px = (int)xa; px <= (int)xb; px++) {
-      // Position zwischen zwei Messwerten, weich (Catmull-Rom) verbunden
       float f = (px - 4) / sx - i0;
-      if (f < 0) f = 0;
-      int k = (int)f;
-      if (k > n - 2) k = n - 2;
-      float t = f - k;
-      float p0 = kurveY(k > 0 ? k - 1 : k), p1 = kurveY(k), p2 = kurveY(k + 1), p3 = kurveY(k + 2 < n ? k + 2 : k + 1);
-      float t2 = t * t, t3 = t2 * t;
-      float y = 0.5f * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+      float y = kurveBei(f, n);
       if (y < 2) y = 2;
       if (y > KH - 6) y = KH - 6;
-      // Fläche mit Verlauf: oben kräftiger, unten blasser
-      for (int py = (int)y + 1; py < KH - 5; py++) {
+      for (int py = (int)y + 1; py < KH - 5; py++) {   // Fläche: oben kräftiger, unten blasser
         float tief = (py - y) / (float)(KH - 6 - y + 1);
-        kpMisch(px, py, lf, (int)(95 - 80 * tief));
+        kpMisch(px, py, lf, (int)(90 - 80 * tief));
       }
-      // Steigung für gleichmäßig dicke Linie
-      float yN = y;
-      {
-        float f2 = f + 0.25f / sx * 4;
-        int k2 = (int)f2;
-        if (k2 > n - 2) k2 = n - 2;
-        float tt = f2 - k2;
-        float q0 = kurveY(k2 > 0 ? k2 - 1 : k2), q1 = kurveY(k2), q2 = kurveY(k2 + 1), q3 = kurveY(k2 + 2 < n ? k2 + 2 : k2 + 1);
-        yN = 0.5f * ((2 * q1) + (-q0 + q2) * tt + (2 * q0 - 5 * q1 + 4 * q2 - q3) * tt * tt + (-q0 + 3 * q1 - 3 * q2 + q3) * tt * tt * tt);
-      }
-      float steig = (yN - y);
+      float steig = kurveBei(f + 1.0f / sx, n) - y;   // Steigung für gleichmäßig dicke Linie
       float korr = 1.0f / sqrtf(1 + steig * steig);
-      for (int py = (int)y - 4; py <= (int)y + 4; py++) {
+      for (int py = (int)y - 5; py <= (int)y + 5; py++) {
         float d = fabsf(py + 0.5f - y) * korr;
-        float a = 1.35f + 0.5f - d;  // Linie ca. 2,7 px dick
+        float a = 1.5f + 0.5f - d;  // Linie ca. 3 px dick
         if (a > 0) kpMisch(px, py, lf, (int)(a > 1 ? 255 : a * 255));
       }
     }
@@ -501,11 +586,11 @@ void zeichneVerlauf() {
   // 4. Punkt am neuesten Wert
   if (n >= 1) {
     float cx = 4 + (HIST_MAX - 1) * sx, cy = kurveY(n - 1);
-    for (int y = -7; y <= 7; y++)
-      for (int x = -7; x <= 7; x++) {
+    for (int y = -8; y <= 8; y++)
+      for (int x = -8; x <= 8; x++) {
         float d = sqrtf(x * x + y * y);
-        kpMisch((int)cx + x, (int)cy + y, cKarte, (int)((6.2f - d) * 255));
-        kpMisch((int)cx + x, (int)cy + y, lf, (int)((4.2f - d) * 255));
+        kpMisch((int)cx + x, (int)cy + y, cKarte, (int)((7.0f - d) * 255));
+        kpMisch((int)cx + x, (int)cy + y, lf, (int)((4.6f - d) * 255));
       }
   }
 
@@ -513,7 +598,7 @@ void zeichneVerlauf() {
   for (int s = 0; s < 3; s++) {
     int y = KY + (int)((KH - 6) - stufen[s] * (KH - 12) / 100.0f + 0.5f);
     snprintf(z, sizeof(z), "%d", stufen[s]);
-    textRechts(KX - 8, y + 5, F_KLEIN, cText2, z);
+    textRechts(KX - 8, y + 6, F_KLEIN, cText2, z);
   }
   int segStart = 0;
   for (int s = 1; s <= HIST_MAX; s++) {
@@ -526,36 +611,165 @@ void zeichneVerlauf() {
         int d = tagAnSlot[s - 1];
         if (d == 0) lab = "heute"; else { snprintf(tmp, sizeof(tmp), "-%d T", d); lab = tmp; }
       }
-      if (xb - xa > textBreite(F_KLEIN, lab) + 2) textMitte((xa + xb) / 2, KY + KH + 16, F_KLEIN, cText2, lab);
+      int xm = (xa + xb) / 2, b = textBreite(F_KLEIN, lab);
+      if (xm + b / 2 > 294) xm = 294 - b / 2;
+      if (xb - xa > b + 2) textMitte(xm, KY + KH + 18, F_KLEIN, cText2, lab);
       segStart = s;
     }
   }
 
   if (n == 0) {
-    textMitte(KX + KW / 2, KY + KH / 2, F_KLEIN, cText2, "Noch keine Werte gesammelt");
+    textMitte(KX + KW / 2, KY + KH / 2, F_KLEIN, cText2, "Noch keine Werte");
   } else {
     int minP = 101, maxP = -1;
     for (int i = 0; i < n; i++) { if (hist[i] < minP) minP = hist[i]; if (hist[i] > maxP) maxP = hist[i]; }
     int diff = literVon(hist[n - 1]) - literVon(hist[0]);
     snprintf(z, sizeof(z), "Min %d %%  ·  Max %d %%  ·  %+d L", minP, maxP, diff);
-    textMitte(160, 212, F_KLEIN, cText2, z);
+    textMitte(160, 208, F_KLEIN, cText2, z);
+  }
+  zeichnePunkte();
+}
+
+// Wie viel von einem Pixel in einem abgerundeten Rechteck liegt (0..1)
+float abdeckung(float px, float py, float x, float y, float w, float h, float r) {
+  float qx = fabsf(px - (x + w / 2)) - (w / 2 - r), qy = fabsf(py - (y + h / 2)) - (h / 2 - r);
+  float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
+  float d = sqrtf(ax * ax + ay * ay) + fminf(fmaxf(qx, qy), 0) - r;
+  return fminf(fmaxf(0.5f - d, 0), 1);
+}
+
+// Blaue Fuellung in einer runden Spur: unten folgt sie der Spur, oben ist sie selbst rund
+void balkenFuellung(int x, int y, int w, int h, int hf, uint16_t farbe) {
+  int y0 = y + h - hf;
+  float rf = hf < w ? hf / 2.0f : w / 2.0f;
+  for (int yy = y0; yy < y + h; yy++)
+    for (int xx = x; xx < x + w; xx++) {
+      float at = abdeckung(xx + 0.5f, yy + 0.5f, x, y, w, h, w / 2.0f);
+      if (at <= 0) continue;
+      float af = fminf(at, abdeckung(xx + 0.5f, yy + 0.5f, x, y0, w, hf, rf));
+      if (af <= 0) continue;
+      uint16_t spur = mische(cSpur, cKarte, (int)(at * 255));
+      gfx->drawPixel(xx, yy, mische(farbe, spur, (int)(af * 255)));
+    }
+}
+
+// =====================================================================
+//  Seite 3: Wetter
+// =====================================================================
+void zeichneWetter() {
+  karteMitTitel("Wetter");
+  char z[48];
+  if (ortOk) textRechtsGekuerzt(294, 39, F_KLEIN, cText2, ortName, 150, cKarte);
+  if (!wetterOk) {
+    const char *t1 = "Lade Wetter…", *t2 = "";
+    if (portalAktiv || !wlanName[0]) { t1 = "Erst WLAN einrichten"; t2 = "(Seite Einstellungen)"; }
+    else if (!wlanVerbunden) { t1 = "Kein WLAN"; t2 = "versuche es weiter…"; }
+    else if (!ortOk) { t1 = "Ort nicht gefunden"; t2 = "bitte Ort prüfen"; }
+    text(26, 100, F_MITTEL, cText, t1);
+    text(26, 126, F_KLEIN, cText2, t2);
+    zeichnePunkte();
+    return;
+  }
+  float summe = 0, maxR = 4;
+  for (int i = 0; i < 7; i++) { summe += wRegen[i]; if (wRegen[i] > maxR) maxR = wRegen[i]; }
+
+  snprintf(z, sizeof(z), "%.0f°", wTemp);
+  if (!strcmp(z, "-0°")) strcpy(z, "0°");
+  int tx = text(22, 110, F_GROSS, cText, z);
+  int x2 = tx + 16 > 136 ? tx + 16 : 136;
+  textGekuerzt(x2, 78, F_MITTEL, cText, wetterText(wCode), 294 - x2, cKarte);
+  snprintf(z, sizeof(z), "Heute %.0f° bis %.0f°", wMin[0], wMax[0]);
+  textGekuerzt(x2, 100, F_KLEIN, cText2, z, 294 - x2, cKarte);
+  snprintf(z, sizeof(z), "%.0f mm in 7 Tagen", summe);
+  textGekuerzt(x2, 121, F_KLEIN, cBlau, z, 294 - x2, cKarte);
+
+  const int gy = 134, gh = 38, bw = 20;
+  for (int i = 0; i < 7; i++) {
+    int cx = 43 + i * 39, x = cx - bw / 2;
+    rundRechteck(x, gy, bw, gh, bw / 2, cSpur, cKarte);
+    int h = (int)(wRegen[i] / maxR * gh + 0.5f);
+    if (wRegen[i] > 0.05f && h < 5) h = 5;
+    if (h > 0) balkenFuellung(x, gy, bw, gh, h, cBlau);
+    snprintf(z, sizeof(z), wRegen[i] < 9.5f ? "%.1f" : "%.0f", wRegen[i]);
+    for (char *c = z; *c; c++) if (*c == '.') *c = ',';   // deutsches Komma
+    textMitte(cx, gy + gh + 18, F_KLEIN, cText, z);
+    textMitte(cx, gy + gh + 38, F_KLEIN, cText2, wTag[i]);
   }
   zeichnePunkte();
 }
 
 // =====================================================================
-//  Seite 3: Statistik
+//  Seite 4: Regen-Zufluss (Wie viel Wasser kommt vom Dach in den Tank?)
+// =====================================================================
+int literVomRegen(float mm) { return (int)(mm * DACH_M2 * DACH_FAKTOR + 0.5f); }
+
+void zeichneZufluss() {
+  karteMitTitel("Zufluss");
+  char z[48];
+  textRechts(294, 39, F_KLEIN, cText2, "Dach 180 m²");
+  if (!wetterOk) {
+    text(26, 100, F_MITTEL, cText, "Noch kein Wetter");
+    text(26, 126, F_KLEIN, cText2, "Braucht WLAN und Ort");
+    zeichnePunkte();
+    return;
+  }
+  int summe = 0;
+  for (int i = 0; i < 7; i++) summe += literVomRegen(wRegen[i]);
+  text(26, 68, F_KLEIN, cText2, "Erwartet in 7 Tagen");
+  snprintf(z, sizeof(z), "+%d", summe);
+  int x = text(22, 116, F_GROSS, cBlau, z);
+  text(x + 4, 116, F_MITTEL, cBlau, "L");
+
+  // Rechts: wird der Tank voll – und wann?
+  if (gutCm >= 0) {
+    int liter = literVon((int)(prozentVon(gutCm) + 0.5));
+    int frei = (int)TANK_LITER - liter;
+    int stand = liter, vollTag = -1;
+    for (int i = 0; i < 7 && vollTag < 0; i++) { stand += literVomRegen(wRegen[i]); if (stand >= TANK_LITER) vollTag = i; }
+    if (vollTag >= 0) {
+      textRechts(294, 90, F_KLEIN, cText2, "Tank voll");
+      snprintf(z, sizeof(z), vollTag == 0 ? "heute" : "ab %s", wTag[vollTag]);
+      textRechts(294, 116, F_MITTEL, cGruen, z);
+    } else {
+      textRechts(294, 90, F_KLEIN, cText2, "danach");
+      snprintf(z, sizeof(z), "%d %%", (int)(stand * 100 / TANK_LITER + 0.5f));
+      textRechts(294, 116, F_MITTEL, farbeFuer(stand * 100 / TANK_LITER), z);
+    }
+    gfx->drawFastHLine(26, 130, 268, cSpur);
+    text(26, 156, F_KLEIN, cText2, "Platz im Tank");
+    snprintf(z, sizeof(z), "%d L", frei < 0 ? 0 : frei);
+    textRechts(294, 157, F_MITTEL, cText, z);
+    int ueber = liter + summe - (int)TANK_LITER;
+    if (ueber > 0) {
+      text(26, 182, F_KLEIN, cText2, "Läuft über, ca.");
+      snprintf(z, sizeof(z), "%d L", ueber);
+    } else {
+      text(26, 182, F_KLEIN, cText2, "Heute + morgen");
+      snprintf(z, sizeof(z), "+%d L", literVomRegen(wRegen[0]) + literVomRegen(wRegen[1]));
+    }
+    textRechts(294, 183, F_MITTEL, cText, z);
+  } else {
+    gfx->drawFastHLine(26, 130, 268, cSpur);
+    text(26, 156, F_KLEIN, cText2, "Füllstand fehlt noch");
+  }
+  snprintf(z, sizeof(z), "1 mm Regen  =  ca. %d L", literVomRegen(1));
+  textMitte(160, 210, F_KLEIN, cText2, z);
+  zeichnePunkte();
+}
+
+// =====================================================================
+//  Seite 5: Statistik
 // =====================================================================
 void vergleichsZeile(const char *titel, int alt, int jetzt, int y) {
   char z[32];
-  text(24, y, F_KLEIN, cText2, titel);
-  if (alt < 0) { textRechts(296, y, F_KLEIN, cText2, "kein Wert"); return; }
+  text(26, y, F_KLEIN, cText2, titel);
+  if (alt < 0) { textRechts(294, y, F_KLEIN, cText2, "kein Wert"); return; }
   snprintf(z, sizeof(z), "%d %%", alt);
   text(150, y, F_KLEIN, cText, z);
   if (jetzt >= 0) {
     int d = literVon(jetzt) - literVon(alt);
     snprintf(z, sizeof(z), "%+d L", d);
-    textRechts(296, y, F_MITTEL, d >= 0 ? cGruen : cOrange, z);
+    textRechts(294, y + 1, F_MITTEL, d >= 0 ? cGruen : cOrange, z);
   }
 }
 
@@ -563,198 +777,166 @@ void zeichneStatistik() {
   karteMitTitel("Statistik");
   char z[64];
   int jetzt = gutCm >= 0 ? (int)(prozentVon(gutCm) + 0.5) : -1;
-  text(24, 66, F_KLEIN, cText2, "Jetzt");
+  text(26, 72, F_KLEIN, cText2, "Jetzt");
   if (jetzt >= 0) {
     snprintf(z, sizeof(z), "%d %%  ·  %d L", jetzt, literVon(jetzt));
-    textRechts(296, 67, F_MITTEL, cText, z);
-  } else textRechts(296, 66, F_KLEIN, cText2, "noch kein Messwert");
-  gfx->drawFastHLine(24, 80, 272, cSpur);
+    textRechts(294, 73, F_MITTEL, cText, z);
+  } else textRechts(294, 72, F_KLEIN, cText2, "noch kein Wert");
+  gfx->drawFastHLine(26, 86, 268, cSpur);
 
   if (!zeitOk) {
-    text(24, 110, F_KLEIN, cText2, "Für Datum und Vergleich braucht");
-    text(24, 132, F_KLEIN, cText2, "das Display einmal WLAN.");
+    text(26, 116, F_KLEIN, cText2, "Für Datum und Vergleich");
+    text(26, 138, F_KLEIN, cText2, "braucht das Display WLAN.");
     zeichnePunkte();
     return;
   }
   long heute = heuteTag();
-  vergleichsZeile("Gestern", wertAmTag(heute - 1), jetzt, 106);
-  vergleichsZeile("Vor 7 Tagen", wertAmTag(heute - 7), jetzt, 132);
-  gfx->drawFastHLine(24, 144, 272, cSpur);
+  vergleichsZeile("Gestern", wertAmTag(heute - 1), jetzt, 112);
+  vergleichsZeile("Vor 7 Tagen", wertAmTag(heute - 7), jetzt, 138);
+  gfx->drawFastHLine(26, 150, 268, cSpur);
 
-  rundRechteck(24, 152, 42, 34, 10, cSpur, cKarte);
-  textMitte(45, 176, F_MITTEL, cText, "<", cSpur);
-  rundRechteck(254, 152, 42, 34, 10, cSpur, cKarte);
-  textMitte(275, 176, F_MITTEL, cText, ">", cSpur);
+  pfeilKnopf(24, 158, 50, 34, true);
+  pfeilKnopf(246, 158, 50, 34, false);
   datumText(heute - wahlTage, z, sizeof(z));
-  textMitte(160, 175, F_KLEIN, cText, z);
+  textMitte(160, 181, F_KLEIN, cText, z);
 
   int alt = wertAmTag(heute - wahlTage);
-  if (alt < 0) snprintf(z, sizeof(z), "vor %d Tagen: noch kein Wert", wahlTage);
+  if (alt < 0) snprintf(z, sizeof(z), "vor %d Tagen: kein Wert", wahlTage);
   else snprintf(z, sizeof(z), "Damals %d %%  ·  Änderung %+d L", alt, jetzt >= 0 ? literVon(jetzt) - literVon(alt) : 0);
-  textMitte(160, 210, F_KLEIN, alt < 0 ? cText2 : cText, z);
+  textMitte(160, 211, F_KLEIN, alt < 0 ? cText2 : cText, z);
   zeichnePunkte();
 }
 
 // =====================================================================
-//  Seite 4: Wetter
-// =====================================================================
-void zeichneWetter() {
-  karteMitTitel("Wetter");
-  char z[48];
-  if (ortOk) text(24, 58, F_KLEIN, cText2, ortName);
-  if (!wetterOk) {
-    const char *t = "Lade Wetter…";
-    if (portalAktiv || !wlanName[0]) t = "Erst WLAN einrichten (Seite Info)";
-    else if (!wlanVerbunden) t = "Kein WLAN, versuche weiter…";
-    else if (!ortOk) t = "Ort nicht gefunden, bitte prüfen";
-    text(24, 100, F_KLEIN, cText2, t);
-    zeichnePunkte();
-    return;
-  }
-  float summe = 0, maxR = 4;
-  for (int i = 0; i < 7; i++) { summe += wRegen[i]; if (wRegen[i] > maxR) maxR = wRegen[i]; }
-  snprintf(z, sizeof(z), "Regen 7 Tage: %.0f mm", summe);
-  textRechts(296, 36, F_KLEIN, cBlau, z);
-
-  snprintf(z, sizeof(z), "%.0f°", wTemp);
-  text(22, 116, F_GROSS, cText, z);
-  text(128, 94, F_MITTEL, cText, wetterText(wCode));
-  snprintf(z, sizeof(z), "Heute %.0f° bis %.0f°", wMin[0], wMax[0]);
-  text(128, 116, F_KLEIN, cText2, z);
-
-  const int gy = 130, gh = 54;
-  for (int i = 0; i < 7; i++) {
-    int x = 30 + i * 39;
-    rundRechteck(x, gy, 24, gh, 8, cSpur, cKarte);
-    int h = (int)(wRegen[i] / maxR * gh + 0.5f);
-    if (wRegen[i] > 0.05f && h < 6) h = 6;
-    if (h > 0) rundRechteck(x, gy + gh - h, 24, h, h < 16 ? h / 2 : 8, cBlau, cSpur);
-    snprintf(z, sizeof(z), wRegen[i] < 9.5f ? "%.1f" : "%.0f", wRegen[i]);
-    textMitte(x + 12, gy + gh + 16, F_KLEIN, cText, z);
-    textMitte(x + 12, gy + gh + 34, F_KLEIN, cText2, wTag[i]);
-  }
-  zeichnePunkte();
-}
-
-// =====================================================================
-//  Seite 5: Info / Einrichten
+//  Seite 6: Einstellungen / Einrichten
 // =====================================================================
 void zeichneInfo() {
   char z[96];
   if (portalAktiv) {
     karteMitTitel("WLAN einrichten");
     snprintf(z, sizeof(z), "WIFI:T:WPA;S:%s;P:%s;;", SETUP_WLAN, setupPass);
-    zeichneQr(z, 20, 48, 4);
-    int x = 162;
+    zeichneQr(z, 18, 52, 4);
+    const int x = 160, mb = 296 - x;
     if (verbindeZustand == 1) {
-      text(x, 70, F_KLEIN, cText2, "Verbinde mit");
-      text(x, 94, F_MITTEL, cText, wlanName);
-      text(x, 124, F_KLEIN, cText2, "bitte kurz warten…");
+      text(x, 76, F_KLEIN, cText2, "Verbinde mit");
+      textGekuerzt(x, 102, F_MITTEL, cText, wlanName, mb, cKarte);
+      text(x, 128, F_KLEIN, cText2, "kurz warten…");
     } else if (verbindeZustand == 2) {
-      text(x, 70, F_MITTEL, cRot, "Hat nicht");
-      text(x, 94, F_MITTEL, cRot, "geklappt");
+      text(x, 76, F_MITTEL, cRot, "Hat nicht");
+      text(x, 100, F_MITTEL, cRot, "geklappt");
       // Fehlertext: Zeilen sind mit | getrennt
       char zeile[40];
       const char *p = verbindeText;
-      int y = 124;
-      while (*p && y <= 168) {
+      int y = 126;
+      while (*p && y <= 182) {
         const char *e = strchr(p, '|');
         int len = e ? (int)(e - p) : (int)strlen(p);
         snprintf(zeile, sizeof(zeile), "%.*s", len, p);
-        text(x, y, F_KLEIN, cText, zeile);
+        textGekuerzt(x, y, F_KLEIN, cText, zeile, mb, cKarte);
         y += 20;
         p += len + (e ? 1 : 0);
       }
     } else if (verbindeZustand == 3) {
-      text(x, 80, F_MITTEL, cGruen, "Verbunden!");
-      text(x, 108, F_KLEIN, cText, wlanName);
-      text(x, 136, F_KLEIN, cText2, "Startet gleich");
+      text(x, 86, F_MITTEL, cGruen, "Verbunden!");
+      textGekuerzt(x, 112, F_KLEIN, cText, wlanName, mb, cKarte);
+      text(x, 138, F_KLEIN, cText2, "Startet gleich");
     } else {
-      text(x, 66, F_KLEIN, cText, "1. QR-Code mit der");
-      text(x, 86, F_KLEIN, cText, "    Handy-Kamera");
-      text(x, 106, F_KLEIN, cText, "    scannen");
-      text(x, 132, F_KLEIN, cText, "2. Seite öffnet sich");
-      text(x, 158, F_KLEIN, cText, "3. WLAN und Ort");
-      text(x, 178, F_KLEIN, cText, "    eintragen");
+      text(x, 72, F_KLEIN, cText, "1. QR-Code");
+      text(x + 18, 92, F_KLEIN, cText2, "scannen");
+      text(x, 120, F_KLEIN, cText, "2. Seite öffnet");
+      text(x + 18, 140, F_KLEIN, cText2, "sich");
+      text(x, 168, F_KLEIN, cText, "3. WLAN + Ort");
+      text(x + 18, 188, F_KLEIN, cText2, "eintragen");
     }
-    snprintf(z, sizeof(z), "Ohne QR:  Passwort  %s", setupPass);
-    textMitte(160, 212, F_KLEIN, cText2, z);
+    snprintf(z, sizeof(z), "Passwort:  %s", setupPass);
+    textMitte(160, 211, F_KLEIN, cText2, z);
   } else {
     karteMitTitel("Einstellungen");
     snprintf(z, sizeof(z), "v%d · %s", FW_VERSION, updateText);
-    textRechts(296, 36, F_KLEIN, cText2, z);
+    textRechtsGekuerzt(294, 39, F_KLEIN, cText2, z, 110, cKarte);
     // WLAN und Ort
     snprintf(z, sizeof(z), "WLAN  %s", wlanName[0] ? wlanName : "–");
-    textGekuerzt(24, 62, F_KLEIN, cText, z, 272, cKarte);
+    textGekuerzt(26, 68, F_KLEIN, cText, z, 268, cKarte);
     if (wlanVerbunden) snprintf(z, sizeof(z), "verbunden  ·  %s", ipText);
     else snprintf(z, sizeof(z), "nicht verbunden");
-    text(24, 82, F_KLEIN, wlanVerbunden ? cGruen : cOrange, z);
+    textGekuerzt(26, 90, F_KLEIN, wlanVerbunden ? cGruen : cOrange, z, 268, cKarte);
     const char *m = modus == 0 ? "Auto" : (modus == 1 ? "Hell" : "Dunkel");
     snprintf(z, sizeof(z), "Ort  %s  ·  Anzeige %s", ortName[0] ? ortName : "–", m);
-    textGekuerzt(24, 102, F_KLEIN, cText2, z, 272, cKarte);
+    textGekuerzt(26, 112, F_KLEIN, cText2, z, 268, cKarte);
     // Knopf
-    uint16_t knopf = infoBestaetigen ? cOrange : cSpur;
-    rundRechteck(24, 112, 272, 32, 10, knopf, cKarte);
-    textMitte(160, 133, F_KLEIN, infoBestaetigen ? cWeiss : cText,
-              infoBestaetigen ? "Nochmal tippen = neu einrichten" : "WLAN neu einrichten", knopf);
-    // Protokoll-Kachel: die letzten drei Ereignisse
-    rundRechteck(24, 150, 272, 68, 10, cSpur, cKarte);
-    text(34, 167, F_KLEIN, cText2, "Protokoll", cSpur);
-    textRechts(286, 167, F_KLEIN, cText2, "antippen", cSpur);
-    int y = 186;
-    for (int i = logAnzahl - 1; i >= 0 && i >= logAnzahl - 2; i--, y += 19) {
-      const char *l = logZeile(i);
-      textGekuerzt(34, y, F_KLEIN, istFehlerZeile(l) ? cOrange : cText, l, 252, cSpur);
+    // Drei Knoepfe. WLAN und Loeschen muss man zur Sicherheit zweimal tippen.
+    uint16_t k1 = infoBestaetigen == 1 ? cOrange : cSpur, k3 = infoBestaetigen == 2 ? cRot : cSpur;
+    rundRechteck(24, 122, 84, 34, 17, k1, cKarte);
+    textMitte(66, 145, F_KLEIN, infoBestaetigen == 1 ? cWeiss : cText, infoBestaetigen == 1 ? "Nochmal" : "WLAN", k1);
+    rundRechteck(118, 122, 84, 34, 17, cSpur, cKarte);
+    textMitte(160, 145, F_KLEIN, cText, "Export", cSpur);
+    rundRechteck(212, 122, 84, 34, 17, k3, cKarte);
+    textMitte(254, 145, F_KLEIN, infoBestaetigen == 2 ? cWeiss : cText, infoBestaetigen == 2 ? "Nochmal" : "Löschen", k3);
+    // Protokoll-Kachel: das letzte Ereignis
+    rundRechteck(24, 164, 272, 50, 14, cSpur, cKarte);
+    text(38, 182, F_KLEIN, cText2, "Protokoll", cSpur);
+    textRechts(282, 182, F_KLEIN, cText2, "antippen", cSpur);
+    if (logAnzahl > 0) {
+      const char *l = logZeile(logAnzahl - 1);
+      textGekuerzt(38, 204, F_KLEIN, istFehlerZeile(l) ? cOrange : cText, l, 244, cSpur);
     }
   }
   zeichnePunkte();
-}
-
-// Text, der zu lang ist, hinten mit "…" abschneiden
-void textGekuerzt(int x, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg) {
-  char b[LOG_LEN + 4];
-  snprintf(b, sizeof(b), "%s", s);
-  if (textBreite(f, b) <= maxB) { text(x, y, f, farbe, b, bg); return; }
-  int n = strlen(b);
-  while (n > 0) {
-    n--;
-    while (n > 0 && (b[n] & 0xC0) == 0x80) n--;  // nicht mitten in einem Umlaut schneiden
-    b[n] = 0;
-    char t[LOG_LEN + 8];
-    snprintf(t, sizeof(t), "%s…", b);
-    if (textBreite(f, t) <= maxB) { text(x, y, f, farbe, t, bg); return; }
-  }
 }
 
 bool istFehlerZeile(const char *l) {
   return strstr(l, "Fehler") || strstr(l, "fehlgeschlagen") || strstr(l, "falsch") || strstr(l, "nicht");
 }
 
+// Export: QR-Code fuehrt zur CSV-Datei auf dem Display
+void zeichneExport() {
+  karteMitTitel("Export");
+  textRechts(294, 39, F_KLEIN, cText2, "Tippen = zurück");
+  if (!wlanVerbunden) {
+    text(26, 100, F_MITTEL, cText, "Erst WLAN verbinden");
+    text(26, 126, F_KLEIN, cText2, "Das Handy lädt die Datei übers WLAN.");
+    return;
+  }
+  char z[64];
+  snprintf(z, sizeof(z), "http://%s/export.csv", ipText);
+  zeichneQr(z, 18, 52, 4);
+  const int x = 160;
+  text(x, 72, F_KLEIN, cText, "Mit dem Handy");
+  text(x, 92, F_KLEIN, cText, "scannen");
+  text(x, 120, F_KLEIN, cText2, "Lädt Verlauf");
+  text(x, 140, F_KLEIN, cText2, "und Tageswerte");
+  text(x, 160, F_KLEIN, cText2, "als Tabelle");
+  text(x, 188, F_KLEIN, cText2, "(gleiches WLAN)");
+  textMitte(160, 211, F_KLEIN, cText2, "tankanzeige.local/export.csv");
+}
+
 // Ganze Liste (nach Antippen der Protokoll-Kachel)
 void zeichneProtokollVoll() {
   karteMitTitel("Protokoll");
-  textRechts(296, 36, F_KLEIN, cText2, "Tippen = zurück");
-  if (logAnzahl == 0) { text(24, 70, F_KLEIN, cText2, "Noch nichts passiert"); return; }
-  int y = 62;
-  for (int i = logAnzahl - 1; i >= 0 && y <= 212; i--, y += 19) {
+  textRechts(294, 39, F_KLEIN, cText2, "Tippen = zurück");
+  if (logAnzahl == 0) { text(26, 72, F_KLEIN, cText2, "Noch nichts passiert"); return; }
+  int y = 70;
+  for (int i = logAnzahl - 1; i >= 0 && y <= 210; i--, y += 23) {
     const char *l = logZeile(i);
-    textGekuerzt(24, y, F_KLEIN, istFehlerZeile(l) ? cOrange : (i == logAnzahl - 1 ? cText : cText2), l, 272, cKarte);
+    textGekuerzt(26, y, F_KLEIN, istFehlerZeile(l) ? cOrange : (i == logAnzahl - 1 ? cText : cText2), l, 268, cKarte);
   }
 }
 
 void zeichneMeldung() {
   gfx->fillScreen(cBg);
-  rundRechteck(10, 70, 300, 100, 18, cKarte, cBg);
-  text(24, 108, F_MITTEL, cText, meldung1);
-  text(24, 140, F_KLEIN, cText2, meldung2);
+  rundRechteck(10, 66, 300, 108, R_KARTE, cKarte, cBg);
+  textGekuerzt(26, 108, F_MITTEL, cText, meldung1, 268, cKarte);
+  textGekuerzt(26, 140, F_KLEIN, cText2, meldung2, 268, cKarte);
 }
 
 void seiteZeichnen(int status) {
   if (meldung1[0]) { zeichneMeldung(); return; }
   if (seite == S_INFO && protokollVoll && !portalAktiv) { zeichneProtokollVoll(); zeichnePunkte(); return; }
+  if (seite == S_INFO && exportZeigen && !portalAktiv) { zeichneExport(); zeichnePunkte(); return; }
   if (seite == S_FUELL) zeichneSeiteFuell(status);
   else if (seite == S_VERLAUF) zeichneVerlauf();
   else if (seite == S_STATISTIK) zeichneStatistik();
   else if (seite == S_WETTER) zeichneWetter();
+  else if (seite == S_ZUFLUSS) zeichneZufluss();
   else zeichneInfo();
 }

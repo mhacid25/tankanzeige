@@ -1,5 +1,5 @@
 // =====================================================================
-//  CYD_Tankanzeige  -  Fuellstandsanzeige fuer die Zisterne (Version 10)
+//  CYD_Tankanzeige  -  Fuellstandsanzeige fuer die Zisterne (Version 14)
 //
 //  Seiten (wischen oder am Rand antippen):
 //    1 Fuellstand  2 Verlauf  3 Statistik  4 Wetter  5 Einstellungen (WLAN, Protokoll)
@@ -40,7 +40,7 @@
 #include <esp_heap_caps.h>
 
 // ---------------- Version und Update-Adressen ----------------
-extern const int FW_VERSION = 10;  // bei jeder neuen Version um 1 erhoehen (und in version.txt)
+extern const int FW_VERSION = 14;  // bei jeder neuen Version um 1 erhoehen (und in version.txt)
 const char *URL_VERSION = "https://raw.githubusercontent.com/mhacid25/tankanzeige/main/version.txt";
 const char *URL_FIRMWARE = "https://raw.githubusercontent.com/mhacid25/tankanzeige/main/firmware/CYD_Tankanzeige.bin";
 extern const char *SETUP_WLAN = "Tankanzeige-Setup";
@@ -109,6 +109,7 @@ char wlanPass[65] = "";
 float ortLat = 0, ortLon = 0;
 bool warVerbunden = false;
 unsigned long startZeit = 0;
+unsigned long verbundenSeit = 0;   // wann das WLAN zuletzt verbunden wurde
 unsigned long letzteWetterAbfrage = 0;
 unsigned long letzteUpdatePruefung = 0;
 bool updateGeprueft = false;
@@ -261,6 +262,18 @@ void speichereProbe(float cm) {
   prefs.putBytes("hist", hist, HIST_MAX);
   prefs.putInt("n", histAnzahl);
 }
+// Verlauf und Tageswerte auf null (z. B. wenn alles fertig eingebaut ist)
+void loescheVerlauf() {
+  memset(hist, 0, sizeof(hist));
+  histAnzahl = 0;
+  memset(tagWert, 255, sizeof(tagWert));
+  memset(tagNr, 0, sizeof(tagNr));
+  prefs.putBytes("hist", hist, HIST_MAX);
+  prefs.putInt("n", 0);
+  prefs.putBytes("tagW", tagWert, TAGE_MAX);
+  prefs.putBytes("tagN", tagNr, sizeof(tagNr));
+  logEintrag("Verlauf gelöscht (Knopf)");
+}
 void speichereTag(float cm) {
   if (!zeitOk) return;
   long tag = heuteTag();
@@ -342,8 +355,42 @@ void seiteStatus() {
   }
   if (wetterOk) h += "<p class='t'>Wetter " + htmlEsc(ortName) + ": " + String(wTemp, 0) + " °C, " + wetterText(wCode) + "</p>";
   h += "<p class='t'>Version " + String(FW_VERSION) + "</p></div>";
-  h += "<div class='k'><a class='b z' href='/einrichten'>WLAN oder Ort ändern</a><a class='b z' href='/protokoll'>Fehlerprotokoll</a></div></body></html>";
+  h += "<div class='k'><a class='b z' href='/export.csv'>Verlauf als CSV laden</a><a class='b z' href='/einrichten'>WLAN oder Ort ändern</a><a class='b z' href='/protokoll'>Fehlerprotokoll</a></div></body></html>";
   server.send(200, "text/html", h);
+}
+
+// Verlauf als CSV-Tabelle (Semikolon, damit Excel sie direkt richtig oeffnet)
+void sendeCsv() {
+  String c = "\xEF\xBB\xBF";  // Kennung fuer Umlaute (UTF-8)
+  c += "Art;Datum;Uhrzeit;Fuellstand %;Liter\r\n";
+  char z[80], d[24];
+  if (zeitOk) {
+    long heute = heuteTag();
+    for (int k = TAGE_MAX - 1; k >= 0; k--) {
+      int v = wertAmTag(heute - k);
+      if (v < 0) continue;
+      time_t t = (time_t)(heute - k) * 86400 + 43200;
+      struct tm g;
+      gmtime_r(&t, &g);
+      snprintf(z, sizeof(z), "Tageswert;%02d.%02d.%04d;;%d;%d\r\n", g.tm_mday, g.tm_mon + 1, g.tm_year + 1900, v, literVon(v));
+      c += z;
+    }
+  }
+  time_t jetzt = time(nullptr);
+  for (int i = 0; i < histAnzahl; i++) {
+    long vorher = (long)(histAnzahl - 1 - i) * (long)(HIST_INTERVALL_MS / 1000);
+    if (zeitOk) {
+      time_t t = jetzt - vorher;
+      struct tm lt;
+      localtime_r(&t, &lt);
+      strftime(d, sizeof(d), "%d.%m.%Y;%H:%M", &lt);
+    } else snprintf(d, sizeof(d), ";vor %ld h", vorher / 3600);
+    snprintf(z, sizeof(z), "alle 3 Stunden;%s;%d;%d\r\n", d, hist[i], literVon(hist[i]));
+    c += z;
+  }
+  server.sendHeader("Content-Disposition", "attachment; filename=tankanzeige-verlauf.csv");
+  server.send(200, "text/csv; charset=utf-8", c);
+  logEintrag("CSV-Export geladen");
 }
 
 void merkeFehlerText(char *aus, size_t n, bool kurz) {
@@ -431,6 +478,7 @@ void richteWebserverEin() {
   server.on("/speichern", HTTP_POST, speichern);
   server.on("/status", sendeStatus);
   server.on("/protokoll", seiteProtokoll);
+  server.on("/export.csv", sendeCsv);
   server.on("/wert.json", []() {
     int p = gutCm >= 0 ? (int)(prozentVon(gutCm) + 0.5) : -1;
     server.send(200, "application/json", "{\"prozent\":" + String(p) + ",\"liter\":" + String(p >= 0 ? literVon(p) : -1) + "}");
@@ -616,18 +664,24 @@ bool leseTouch(int &x, int &y) {
 }
 
 bool tippAufKnopf(int x, int y) {
-  if (seite == S_STATISTIK && zeitOk && y > 146 && y < 192) {
+  if (seite == S_STATISTIK && zeitOk && y > 150 && y < 204) {
     if (x < 80) { if (wahlTage < TAGE_MAX - 1) wahlTage++; return true; }
     if (x > 240) { if (wahlTage > 1) wahlTage--; return true; }
   }
   if (seite == S_INFO && !portalAktiv) {
     if (protokollVoll) { protokollVoll = false; return true; }  // ganze Liste: jedes Tippen = zurueck
-    if (y > 108 && y < 148 && x > 24 && x < 296) {
-      if (infoBestaetigen) { infoBestaetigen = false; logEintrag("WLAN neu einrichten (Knopf)"); startePortal(true); }
-      else { infoBestaetigen = true; infoTippZeit = millis(); }
+    if (exportZeigen) { exportZeigen = false; return true; }    // Export-Ansicht: jedes Tippen = zurueck
+    if (y > 114 && y < 160 && x > 24 && x < 296) {
+      if (x >= 112 && x < 208) { infoBestaetigen = 0; exportZeigen = true; return true; }  // Mitte: Export
+      int k = x < 112 ? 1 : 2;   // links WLAN, rechts Verlauf loeschen
+      if (infoBestaetigen == k) {
+        infoBestaetigen = 0;
+        if (k == 1) { logEintrag("WLAN neu einrichten (Knopf)"); startePortal(true); }
+        else loescheVerlauf();
+      } else { infoBestaetigen = k; infoTippZeit = millis(); }
       return true;
     }
-    if (y >= 148 && y < 222 && x > 24 && x < 296) { protokollVoll = true; return true; }
+    if (y >= 160 && y < 224 && x > 24 && x < 296) { protokollVoll = true; return true; }
   }
   return false;
 }
@@ -667,8 +721,8 @@ void setup() {
   touchSpi.begin(T_CLK, T_MISO, T_MOSI, T_CS);
   ts.begin(touchSpi);
   ts.setRotation(1);
-  setzeFarben(true);
-  ledcWrite(21, 70);
+  setzeFarben(false);  // Standard: heller Modus (besser lesbar)
+  ledcWrite(21, 255);
 
   // Einrichtungs-Passwort aus der Chip-Nummer: steht nirgends im Code
   uint64_t mac = ESP.getEfuseMac();
@@ -736,7 +790,9 @@ void setup() {
     WiFi.begin(wlanName, wlanPass);
     starteFunk();
   }
-  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
+  // Zeitserver als feste Adresse (ohne Namen): sonst kann die Namenssuche der Uhr
+// mit der Wetter-Abfrage zusammenstossen und das Display stuerzt ab (Fehler im esp32-Core).
+  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "162.159.200.123", "162.159.200.1");
   richteWebserverEin();
   startZeit = millis();
   zeigeSeite(0);
@@ -822,6 +878,7 @@ void loop() {
   if (verbunden && !warVerbunden) {
     Serial.printf("WLAN verbunden, IP %s, Kanal %d\n", WiFi.localIP().toString().c_str(), WiFi.channel());
     snprintf(ipText, sizeof(ipText), "%s", WiFi.localIP().toString().c_str());
+    verbundenSeit = millis();
     MDNS.begin(HOSTNAME);
     MDNS.addService("http", "tcp", 80);
     letzteWetterAbfrage = 0;
@@ -837,10 +894,10 @@ void loop() {
   }
 
   // ---- Wetter alle 30 Minuten, Update 1 Minute nach Start und dann alle 24 Stunden ----
-  if (wlanVerbunden && (letzteWetterAbfrage == 0 || jetzt - letzteWetterAbfrage > 1800000UL)) {
+  if (wlanVerbunden && (zeitOk || jetzt - verbundenSeit > 20000) && (letzteWetterAbfrage == 0 || jetzt - letzteWetterAbfrage > 1800000UL)) {
     letzteWetterAbfrage = jetzt;
     holeWetter();
-    if (seite == S_WETTER) neuZeichnen = true;
+    if (seite == S_WETTER || seite == S_ZUFLUSS) neuZeichnen = true;
   }
   if (wlanVerbunden && jetzt - startZeit > 60000 && (!updateGeprueft || jetzt - letzteUpdatePruefung > 86400000UL)) {
     updateGeprueft = true;
@@ -863,9 +920,9 @@ void loop() {
 
   // ---- Touch ----
   int r = pruefeTouch(jetzt);
-  if (r == 1 || r == -1) { seite = (seite + r + SEITEN) % SEITEN; infoBestaetigen = false; protokollVoll = false; neuZeichnen = true; }
+  if (r == 1 || r == -1) { seite = (seite + r + SEITEN) % SEITEN; infoBestaetigen = 0; protokollVoll = false; exportZeigen = false; neuZeichnen = true; }
   if (r == 2) neuZeichnen = true;
-  if (infoBestaetigen && jetzt - infoTippZeit > 4000) { infoBestaetigen = false; if (seite == S_INFO) neuZeichnen = true; }
+  if (infoBestaetigen && jetzt - infoTippZeit > 4000) { infoBestaetigen = 0; if (seite == S_INFO) neuZeichnen = true; }
 
   // ---- BOOT-Taste: kurz = weiter, 1 s = Hell/Dunkel/Auto, 6 s = WLAN neu einrichten ----
   bool gedrueckt = (digitalRead(0) == LOW);
@@ -913,7 +970,7 @@ void loop() {
   static int gezeigtCm = -999;
   int cmJetzt = gutCm >= 0 ? (int)(gutCm + 0.5f) : -999;
   if (seite == S_FUELL && (cmJetzt != gezeigtCm || status != alterStatus)) neuZeichnen = true;
-  if (seite == S_STATISTIK && cmJetzt != gezeigtCm) neuZeichnen = true;
+  if ((seite == S_STATISTIK || seite == S_ZUFLUSS) && cmJetzt != gezeigtCm) neuZeichnen = true;
   if (seite == S_VERLAUF && histNeu) neuZeichnen = true;
   if (neuZeichnen) {
     zeigeSeite(status);
