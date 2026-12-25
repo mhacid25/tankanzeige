@@ -15,6 +15,14 @@ Neu einrichten: Auf der Seite **Info** zweimal auf „WLAN neu einrichten“ tip
 
 Im Heimnetz ist die Anzeige unter `http://tankanzeige.local` erreichbar.
 
+## Fehlerprotokoll
+
+Das Display merkt sich die letzten 40 Ereignisse (Start, WLAN-Versuche mit Fehlergrund, Wetter, Updates, Sensor), auch über einen Neustart hinweg:
+
+- auf dem Display: Seite „Einstellungen“, Kachel „Protokoll“ (antippen = ganze Liste)
+- im Browser: `http://tankanzeige.local/protokoll` (bzw. `192.168.4.1/protokoll` während der Einrichtung)
+- am PC: Serial Monitor mit 115200 Baud
+
 ## Updates aus der Ferne
 
 Das Display prüft eine Minute nach dem Start und danach alle 24 Stunden die Datei `version.txt`. Ist die Zahl dort größer als die eigene Version, lädt es `firmware/CYD_Tankanzeige.bin` und startet neu.
