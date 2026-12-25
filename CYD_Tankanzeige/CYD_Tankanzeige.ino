@@ -1,8 +1,8 @@
 // =====================================================================
-//  CYD_Tankanzeige7  -  Fuellstandsanzeige fuer die Zisterne
+//  CYD_Tankanzeige  -  Fuellstandsanzeige fuer die Zisterne (Version 10)
 //
 //  Seiten (wischen oder am Rand antippen):
-//    1 Fuellstand  2 Verlauf  3 Statistik  4 Wetter  5 Info
+//    1 Fuellstand  2 Verlauf  3 Statistik  4 Wetter  5 Einstellungen (WLAN, Protokoll)
 //
 //  Einrichten ohne PC: Ohne bekanntes WLAN zeigt das Display nach kurzer
 //  Zeit einen QR-Code. Mit der Handy-Kamera scannen, verbinden, auf der
@@ -15,7 +15,9 @@
 //  Arduino IDE: Board "ESP32 Dev Module",
 //  Partition Scheme "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)"
 //  Bibliotheken: GFX Library for Arduino, XPT2046_Touchscreen, ArduinoJson
-//  Dateien im Ordner: CYD_Tankanzeige7.ino, anzeige.h, schrift.h
+//  Dateien im Ordner: CYD_Tankanzeige.ino, anzeige.h, schrift.h
+//  Fehlerprotokoll: Kachel auf der Einstellungsseite, im Browser /protokoll,
+//  und im Serial Monitor (115200)
 // =====================================================================
 #include <Arduino_GFX_Library.h>
 #include <XPT2046_Touchscreen.h>
@@ -33,9 +35,12 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include "qrcode.h"
+#include <stdarg.h>
+#include <esp_system.h>
+#include <esp_heap_caps.h>
 
 // ---------------- Version und Update-Adressen ----------------
-extern const int FW_VERSION = 7;  // bei jeder neuen Version um 1 erhoehen (und in version.txt)
+extern const int FW_VERSION = 10;  // bei jeder neuen Version um 1 erhoehen (und in version.txt)
 const char *URL_VERSION = "https://raw.githubusercontent.com/mhacid25/tankanzeige/main/version.txt";
 const char *URL_FIRMWARE = "https://raw.githubusercontent.com/mhacid25/tankanzeige/main/firmware/CYD_Tankanzeige.bin";
 extern const char *SETUP_WLAN = "Tankanzeige-Setup";
@@ -43,8 +48,30 @@ const char *HOSTNAME = "tankanzeige";
 
 // ---------------- Display und Touch ----------------
 Arduino_DataBus *bus = new Arduino_ESP32SPI(2, 15, 14, 13, 12, HSPI);
-Arduino_GFX *gfx = new Arduino_ILI9341(bus, GFX_NOT_DEFINED, 1);
+Arduino_GFX *tft = new Arduino_ILI9341(bus, GFX_NOT_DEFINED, 1);  // der echte Bildschirm
 #include "anzeige.h"
+
+// Bild erst im Speicher malen, dann in wenigen Bloecken zeigen.
+// Der Speicher wird beim Start geholt: 120 Zeilen (2 Bloecke), notfalls weniger.
+uint16_t *streifen = nullptr;
+int streifenH = 0;
+void holeStreifen() {
+  const int hoehen[] = { 120, 80, 60, 40 };
+  for (int h : hoehen) {
+    streifen = (uint16_t *)heap_caps_malloc(320 * h * 2, MALLOC_CAP_8BIT);
+    if (streifen) { streifenH = h; return; }
+  }
+}
+void zeigeSeite(int status) {
+  if (!streifen) return;
+  lw.buf = streifen;
+  lw.h = streifenH;
+  for (int y = 0; y < 240; y += streifenH) {
+    lw.y0 = y;
+    seiteZeichnen(status);
+    tft->draw16bitRGBBitmap(0, y, streifen, 320, streifenH);
+  }
+}
 
 const int T_CLK = 25, T_MISO = 39, T_MOSI = 32, T_CS = 33, T_IRQ = 36;
 SPIClass touchSpi(VSPI);
@@ -96,7 +123,15 @@ unsigned long letzterScan = 0;
 unsigned long letzterAltVersuch = 0;  // im Portal: gespeichertes WLAN ab und zu probieren
 volatile uint8_t trennGrund = 0;
 bool hintergrundVersuch = false;      // stiller Versuch mit dem gespeicherten WLAN
-struct Netz { char name[33]; int rssi; };
+bool logGeaendert = false;
+unsigned long logGespeichert = 0;
+
+// WLAN-Ereignisse kommen aus einem anderen Programmteil; sie werden hier
+// kurz gesammelt und in loop() ins Protokoll geschrieben.
+struct WlanEreignis { uint8_t art; uint8_t grund; };
+volatile WlanEreignis ereignisse[16];
+volatile uint8_t ereignisKopf = 0, ereignisFuss = 0;
+struct Netz { char name[33]; int rssi; int kanal; int verschl; };
 Netz netze[30];
 int netzAnzahl = 0;
 
@@ -117,6 +152,103 @@ void beiEmpfang(const esp_now_recv_info_t *info, const uint8_t *daten, int laeng
 void starteFunk() {
   esp_now_deinit();
   if (esp_now_init() == ESP_OK) esp_now_register_recv_cb(beiEmpfang);
+}
+
+// =====================================================================
+//  Fehlerprotokoll
+// =====================================================================
+void logEintrag(const char *fmt, ...) {
+  char text[LOG_LEN];
+  char zeit[12];
+  if (zeitOk) {
+    time_t t = time(nullptr);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    snprintf(zeit, sizeof(zeit), "%02d:%02d", lt.tm_hour, lt.tm_min);
+  } else {
+    unsigned long s = millis() / 1000;
+    snprintf(zeit, sizeof(zeit), "+%lu:%02lu", s / 60, s % 60);
+  }
+  va_list a;
+  va_start(a, fmt);
+  char inhalt[LOG_LEN];
+  vsnprintf(inhalt, sizeof(inhalt), fmt, a);
+  va_end(a);
+  snprintf(text, sizeof(text), "%s %s", zeit, inhalt);
+  int i;
+  if (logAnzahl < LOG_MAX) { i = (logStart + logAnzahl) % LOG_MAX; logAnzahl++; }
+  else { i = logStart; logStart = (logStart + 1) % LOG_MAX; }
+  snprintf(logZeilen[i], LOG_LEN, "%s", text);
+  Serial.printf("[Protokoll] %s\n", text);
+  logGeaendert = true;
+}
+
+void ladeProtokoll() {
+  if (prefs.getBytesLength("log") == sizeof(logZeilen)) {
+    prefs.getBytes("log", logZeilen, sizeof(logZeilen));
+    logAnzahl = prefs.getInt("logN", 0);
+    logStart = prefs.getInt("logS", 0);
+    if (logAnzahl < 0 || logAnzahl > LOG_MAX || logStart < 0 || logStart >= LOG_MAX) { logAnzahl = 0; logStart = 0; }
+  }
+}
+
+void speichereProtokoll() {
+  prefs.putBytes("log", logZeilen, sizeof(logZeilen));
+  prefs.putInt("logN", logAnzahl);
+  prefs.putInt("logS", logStart);
+  logGeaendert = false;
+  logGespeichert = millis();
+}
+
+const char *grundText(int g) {
+  switch (g) {
+    case 0: return "keine Antwort";
+    case 2: return "Anmeldung abgelaufen";
+    case 4: return "Verbindung abgelaufen";
+    case 6: return "nicht angemeldet";
+    case 7: return "nicht verbunden";
+    case 8: return "selbst getrennt";
+    case 15: return "Passwort falsch? (Handshake)";
+    case 23: return "Anmeldung abgelehnt";
+    case 36: return "selbst getrennt";
+    case 39: return "Zeitüberschreitung";
+    case 200: return "Signal verloren";
+    case 201: return "WLAN nicht gefunden";
+    case 202: return "Anmeldung abgelehnt";
+    case 203: return "Verbindung abgelehnt";
+    case 204: return "Passwort falsch? (Handshake)";
+    case 205: return "Verbindung fehlgeschlagen";
+    case 210: case 211: return "WPA3/Sicherheit passt nicht";
+    default: return "unbekannt";
+  }
+}
+
+const char *verschlText(int v) {
+  switch (v) {
+    case WIFI_AUTH_OPEN: return "offen";
+    case WIFI_AUTH_WEP: return "WEP";
+    case WIFI_AUTH_WPA_PSK: return "WPA";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
+    case WIFI_AUTH_WPA3_PSK: return "nur WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "Enterprise";
+    default: return "?";
+  }
+}
+
+void verarbeiteWlanEreignisse() {
+  while (ereignisFuss != ereignisKopf) {
+    WlanEreignis e;
+    e.art = ereignisse[ereignisFuss].art;
+    e.grund = ereignisse[ereignisFuss].grund;
+    ereignisFuss = (ereignisFuss + 1) % 16;
+    if (e.art == 1) logEintrag("WLAN getrennt: %d %s", e.grund, grundText(e.grund));
+    else if (e.art == 2) logEintrag("WLAN angemeldet, warte auf IP");
+    else if (e.art == 3) logEintrag("IP %s, Kanal %d, %d dBm", WiFi.localIP().toString().c_str(), WiFi.channel(), WiFi.RSSI());
+    else if (e.art == 4) logEintrag("Handy mit Setup-WLAN verbunden");
+    else if (e.art == 5) logEintrag("Handy vom Setup-WLAN getrennt");
+  }
 }
 
 // =====================================================================
@@ -182,7 +314,8 @@ void seiteEinrichtung() {
   h += "<label>...oder WLAN-Name eintippen</label><input name='s2' autocapitalize='none' autocorrect='off'>";
   h += "<label>WLAN-Passwort</label><input name='p' type='password' autocapitalize='none' autocorrect='off'>";
   h += "<label>Ort für das Wetter</label><input name='o' placeholder='z. B. Biebertal' value='" + htmlEsc(ortName) + "'>";
-  h += "<button type='submit'>Verbinden</button></form></div></body></html>";
+  h += "<button type='submit'>Verbinden</button></form></div>";
+  h += "<div class='k'><a class='b z' href='/protokoll'>Fehlerprotokoll ansehen</a></div></body></html>";
   server.send(200, "text/html", h);
 }
 
@@ -192,7 +325,7 @@ void seiteWarten() {
   h += "<a class='b z' href='/' id='zur' style='display:none'>Nochmal eingeben</a></div>";
   h += "<script>function f(){fetch('/status').then(r=>r.json()).then(j=>{var m=document.getElementById('m');"
        "if(j.z==3){m.innerHTML='<span class=ok>Verbunden!</span> Die Anzeige startet jetzt normal. Dieses Fenster kann zu.';}"
-       "else if(j.z==2){m.innerHTML='<span class=f>Hat nicht geklappt.</span><br>'+j.t;document.getElementById('zur').style.display='block';}"
+       "else if(j.z==2){m.innerHTML='<span class=f>Hat nicht geklappt.</span><br>'+j.t+'<br><a href=/protokoll>Protokoll ansehen</a>';document.getElementById('zur').style.display='block';}"
        "else setTimeout(f,1500);}).catch(()=>setTimeout(f,2000));}setTimeout(f,2000);</script></body></html>";
   server.send(200, "text/html", h);
 }
@@ -209,7 +342,7 @@ void seiteStatus() {
   }
   if (wetterOk) h += "<p class='t'>Wetter " + htmlEsc(ortName) + ": " + String(wTemp, 0) + " °C, " + wetterText(wCode) + "</p>";
   h += "<p class='t'>Version " + String(FW_VERSION) + "</p></div>";
-  h += "<div class='k'><a class='b z' href='/einrichten'>WLAN oder Ort ändern</a></div></body></html>";
+  h += "<div class='k'><a class='b z' href='/einrichten'>WLAN oder Ort ändern</a><a class='b z' href='/protokoll'>Fehlerprotokoll</a></div></body></html>";
   server.send(200, "text/html", h);
 }
 
@@ -220,17 +353,26 @@ void merkeFehlerText(char *aus, size_t n, bool kurz) {
     snprintf(aus, n, kurz ? "Passwort falsch?|Bitte nochmal|eingeben." : "Das Passwort scheint falsch zu sein.");
   else if (g == 210 || g == 211)
     snprintf(aus, n, kurz ? "WPA3 geht nicht.|Am Handy WPA2|einstellen." : "Das WLAN nutzt nur WPA3. Bitte WPA2 (oder WPA2/WPA3) einstellen.");
-  else snprintf(aus, n, kurz ? "Keine Verbindung|(Fehler %d)" : "Keine Verbindung (Fehler %d).", g);
+  else if (g == 0) snprintf(aus, n, kurz ? "Keine Antwort.|Hotspot an und|in der Nähe?" : "Keine Antwort vom WLAN. Ist es eingeschaltet und in der Nähe?");
+  else snprintf(aus, n, kurz ? "Keine Verbindung|(Fehler %d)|siehe Protokoll" : "Keine Verbindung (Fehler %d). Details im Protokoll.", g);
 }
 
 void starteVerbindungsversuch() {
-  trennGrund = 0;
   verbindeZustand = 1;
-  verbindeStart = millis();
+  WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
-  delay(50);
+  delay(200);
+  trennGrund = 0;
+  int gefunden = -1;
+  for (int i = 0; i < netzAnzahl; i++) if (strcmp(netze[i].name, neuName) == 0) gefunden = i;
+  if (gefunden >= 0)
+    logEintrag("%s: %s (Kanal %d, %d dBm, %s)", hintergrundVersuch ? "Probiere" : "Verbinde", neuName,
+               netze[gefunden].kanal, netze[gefunden].rssi, verschlText(netze[gefunden].verschl));
+  else
+    logEintrag("%s: %s (nicht in der Liste)", hintergrundVersuch ? "Probiere" : "Verbinde", neuName);
+  verbindeStart = millis();
   WiFi.begin(neuName, neuPass);
-  if (seite == S_INFO) seiteZeichnen(0);
+  if (seite == S_INFO) zeigeSeite(0);
 }
 
 void speichern() {
@@ -269,6 +411,14 @@ void speichern() {
   starteVerbindungsversuch();
 }
 
+void seiteProtokoll() {
+  String h = FPSTR(HTML_KOPF);
+  h += "<div class='k'><h1>Protokoll</h1><p class='t'>Neuestes oben. Version " + String(FW_VERSION) + "</p><pre style='white-space:pre-wrap;font-size:13px'>";
+  for (int i = logAnzahl - 1; i >= 0; i--) { h += htmlEsc(logZeile(i)); h += "\n"; }
+  h += "</pre><a class='b z' href='/'>Zurück</a></div></body></html>";
+  server.send(200, "text/html", h);
+}
+
 void sendeStatus() {
   char t[120];
   if (verbindeZustand == 2) merkeFehlerText(t, sizeof(t), false); else t[0] = 0;
@@ -280,6 +430,7 @@ void richteWebserverEin() {
   server.on("/einrichten", seiteEinrichtung);
   server.on("/speichern", HTTP_POST, speichern);
   server.on("/status", sendeStatus);
+  server.on("/protokoll", seiteProtokoll);
   server.on("/wert.json", []() {
     int p = gutCm >= 0 ? (int)(prozentVon(gutCm) + 0.5) : -1;
     server.send(200, "application/json", "{\"prozent\":" + String(p) + ",\"liter\":" + String(p >= 0 ? literVon(p) : -1) + "}");
@@ -308,6 +459,8 @@ void uebernehmeScan() {
     if (netzAnzahl >= 30) continue;
     snprintf(netze[netzAnzahl].name, sizeof(netze[0].name), "%s", nm.c_str());
     netze[netzAnzahl].rssi = r;
+    netze[netzAnzahl].kanal = WiFi.channel(i);
+    netze[netzAnzahl].verschl = WiFi.encryptionType(i);
     netzAnzahl++;
   }
   for (int i = 0; i < netzAnzahl; i++)
@@ -319,6 +472,11 @@ void uebernehmeScan() {
 void startePortal(bool trennen) {
   portalAktiv = true;
   verbindeZustand = 0;
+  WiFi.setAutoReconnect(false);  // sonst springt das Einrichtungs-WLAN dauernd den Kanal
+  if (wlanName[0]) {             // klappt das gespeicherte WLAN doch noch, gilt das als Erfolg
+    snprintf(neuName, sizeof(neuName), "%s", wlanName);
+    snprintf(neuPass, sizeof(neuPass), "%s", wlanPass);
+  }
   if (trennen) WiFi.disconnect(false, false);
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(SETUP_WLAN, setupPass);
@@ -327,7 +485,7 @@ void startePortal(bool trennen) {
   letzterScan = millis();
   letzterAltVersuch = millis();
   starteFunk();
-  Serial.printf("Einrichtung aktiv: WLAN %s, Passwort %s\n", SETUP_WLAN, setupPass);
+  logEintrag("Einrichtung offen (%s)", SETUP_WLAN);
   seite = S_INFO;
 }
 
@@ -338,9 +496,10 @@ void schliessePortal() {
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
   starteFunk();
   seite = S_FUELL;
-  Serial.println("Einrichtung beendet");
+  logEintrag("Einrichtung beendet");
 }
 
 // =====================================================================
@@ -351,11 +510,16 @@ bool holeJson(const String &url, JsonDocument &doc) {
   c.setInsecure();
   HTTPClient h;
   h.setTimeout(8000);
+  h.useHTTP10(true);  // Antwort am Stueck, nicht in "Chunks" (sonst kann ArduinoJson sie nicht lesen)
   if (!h.begin(c, url)) return false;
   int code = h.GET();
   bool ok = false;
-  if (code == 200) ok = !deserializeJson(doc, h.getStream());
+  DeserializationError fehler;
+  if (code == 200) { fehler = deserializeJson(doc, h.getStream()); ok = !fehler; }
   h.end();
+  const char *was = url.indexOf("geocoding") > 0 ? "Ort" : "Wetter";
+  if (code != 200) logEintrag("Internet-Fehler %d (%s)", code, was);
+  else if (!ok) logEintrag("%s: Antwort unlesbar (%s)", was, fehler.c_str());
   return ok;
 }
 
@@ -375,10 +539,11 @@ void sucheOrt() {
   JsonDocument doc;
   String url = "https://geocoding-api.open-meteo.com/v1/search?count=1&language=de&format=json&name=" + urlKodieren(ortName);
   if (!holeJson(url, doc)) return;
-  if (!doc["results"][0]["latitude"].is<float>()) { Serial.println("Ort nicht gefunden"); return; }
+  if (!doc["results"][0]["latitude"].is<float>()) { logEintrag("Ort nicht gefunden: %s", ortName); return; }
   ortLat = doc["results"][0]["latitude"];
   ortLon = doc["results"][0]["longitude"];
   ortOk = true;
+  logEintrag("Ort gefunden: %s", ortName);
   prefs.putFloat("lat", ortLat);
   prefs.putFloat("lon", ortLon);
   prefs.putBool("ortOk", true);
@@ -401,6 +566,7 @@ void holeWetter() {
     long tag = tageAusDatum(atoi(d), atoi(d + 5), atoi(d + 8));
     snprintf(wTag[i], sizeof(wTag[i]), "%s", i == 0 ? "Heu" : WT[(tag + 4) % 7]);
   }
+  if (!wetterOk) logEintrag("Wetter geladen");
   wetterOk = true;
 }
 
@@ -411,24 +577,26 @@ void pruefeUpdate() {
   h.setTimeout(8000);
   if (!h.begin(c, URL_VERSION)) return;
   int code = h.GET();
-  if (code != 200) { h.end(); snprintf(updateText, sizeof(updateText), "Update-Check fehlgeschlagen"); return; }
+  if (code != 200) { h.end(); snprintf(updateText, sizeof(updateText), "Update-Check fehlgeschlagen"); logEintrag("Update-Check Fehler %d", code); return; }
   String s = h.getString();
   h.end();
   s.trim();
   int neueste = s.toInt();
-  Serial.printf("Version hier %d, bei GitHub %d\n", FW_VERSION, neueste);
-  if (neueste <= FW_VERSION) { snprintf(updateText, sizeof(updateText), "aktuell"); return; }
-  char z[40];
-  snprintf(z, sizeof(z), "Version %d wird geladen", neueste);
-  meldung("Update…", z);
+  if (neueste <= FW_VERSION) { snprintf(updateText, sizeof(updateText), "aktuell"); logEintrag("Update-Check: aktuell (v%d)", FW_VERSION); return; }
+  logEintrag("Update auf Version %d startet", neueste);
+  speichereProtokoll();
+  snprintf(meldung1, sizeof(meldung1), "Update…");
+  snprintf(meldung2, sizeof(meldung2), "Version %d wird geladen", neueste);
+  zeigeSeite(0);
   NetworkClientSecure c2;
   c2.setInsecure();
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(true);
   if (httpUpdate.update(c2, URL_FIRMWARE) != HTTP_UPDATE_OK) {
     snprintf(updateText, sizeof(updateText), "Update fehlgeschlagen");
-    Serial.println(httpUpdate.getLastErrorString());
-    seiteZeichnen(0);
+    logEintrag("Update Fehler: %s", httpUpdate.getLastErrorString().c_str());
+    meldung1[0] = 0;
+    zeigeSeite(0);
   }
 }
 
@@ -452,10 +620,14 @@ bool tippAufKnopf(int x, int y) {
     if (x < 80) { if (wahlTage < TAGE_MAX - 1) wahlTage++; return true; }
     if (x > 240) { if (wahlTage > 1) wahlTage--; return true; }
   }
-  if (seite == S_INFO && !portalAktiv && y > 158 && y < 210 && x > 24 && x < 296) {
-    if (infoBestaetigen) { infoBestaetigen = false; startePortal(true); }
-    else { infoBestaetigen = true; infoTippZeit = millis(); }
-    return true;
+  if (seite == S_INFO && !portalAktiv) {
+    if (protokollVoll) { protokollVoll = false; return true; }  // ganze Liste: jedes Tippen = zurueck
+    if (y > 108 && y < 148 && x > 24 && x < 296) {
+      if (infoBestaetigen) { infoBestaetigen = false; logEintrag("WLAN neu einrichten (Knopf)"); startePortal(true); }
+      else { infoBestaetigen = true; infoTippZeit = millis(); }
+      return true;
+    }
+    if (y >= 148 && y < 222 && x > 24 && x < 296) { protokollVoll = true; return true; }
   }
   return false;
 }
@@ -490,7 +662,8 @@ void setup() {
   pinMode(LICHT_PIN, INPUT);
   ledcAttach(21, 5000, 8);
   ledcWrite(21, 255);
-  gfx->begin();
+  holeStreifen();  // gleich am Anfang, solange noch viel Speicher am Stueck frei ist
+  tft->begin();
   touchSpi.begin(T_CLK, T_MISO, T_MOSI, T_CS);
   ts.begin(touchSpi);
   ts.setRotation(1);
@@ -513,6 +686,19 @@ void setup() {
     if (histAnzahl < 0 || histAnzahl > HIST_MAX) histAnzahl = 0;
     prefs.getBytes("hist", hist, HIST_MAX);
   }
+  ladeProtokoll();
+  const char *rg = "?";
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: rg = "Strom an"; break;
+    case ESP_RST_EXT: rg = "RST-Taste"; break;
+    case ESP_RST_SW: rg = "Neustart"; break;
+    case ESP_RST_PANIC: rg = "Absturz"; break;
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: rg = "hing fest (Watchdog)"; break;
+    case ESP_RST_BROWNOUT: rg = "zu wenig Strom"; break;
+    default: break;
+  }
+  logEintrag("Start v%d (%s)", FW_VERSION, rg);
+  if (streifenH != 120) logEintrag("Bildspeicher klein: %d Zeilen", streifenH);
   prefs.getBytes("tagW", tagWert, TAGE_MAX);
   prefs.getBytes("tagN", tagNr, sizeof(tagNr));
   prefs.getString("wlan", wlanName, sizeof(wlanName));
@@ -525,7 +711,21 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setHostname(HOSTNAME);
   WiFi.onEvent([](arduino_event_id_t e, arduino_event_info_t info) {
-    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) trennGrund = info.wifi_sta_disconnected.reason;
+    uint8_t art = 0, grund = 0;
+    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      grund = info.wifi_sta_disconnected.reason;
+      art = 1;
+      if (grund != 8 && grund != 36) trennGrund = grund;  // 8/36 = wir haben selbst getrennt
+    } else if (e == ARDUINO_EVENT_WIFI_STA_CONNECTED) art = 2;
+    else if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) art = 3;
+    else if (e == ARDUINO_EVENT_WIFI_AP_STACONNECTED) art = 4;
+    else if (e == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) art = 5;
+    if (art) {
+      uint8_t k = ereignisKopf;
+      ereignisse[k].art = art;
+      ereignisse[k].grund = grund;
+      ereignisKopf = (k + 1) % 16;
+    }
   });
   if (!wlanName[0]) {
     startePortal(false);
@@ -539,7 +739,7 @@ void setup() {
   configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
   richteWebserverEin();
   startZeit = millis();
-  seiteZeichnen(0);
+  zeigeSeite(0);
 }
 
 // =====================================================================
@@ -551,10 +751,17 @@ void loop() {
 
   if (portalAktiv) dns.processNextRequest();
   server.handleClient();
+  verarbeiteWlanEreignisse();
+  if (logGeaendert && jetzt - logGespeichert > 10000) speichereProtokoll();
+  static int logStandGezeigt = -1;
+  if (seite == S_INFO && logAnzahl + logStart * 100 != logStandGezeigt) {
+    static unsigned long z = 0;
+    if (jetzt - z > 1000) { z = jetzt; logStandGezeigt = logAnzahl + logStart * 100; zeigeSeite(0); }
+  }
 
   int status = 0;
   if (letzteZeit != 0) {
-    if (jetzt - letzteZeit > 15000) status = 3;
+    if (millis() - letzteZeit > 30000) status = 3;
     else if (letzterAbstand < 0) status = 2;
     else status = 1;
   }
@@ -562,26 +769,32 @@ void loop() {
   bool verbunden = WiFi.status() == WL_CONNECTED;
 
   // ---- Einrichtung: Verbindungsversuch auswerten ----
-  if (portalAktiv && verbindeZustand == 1) {
-    bool schlimm = trennGrund == 201 || trennGrund == 202 || trennGrund == 210 || trennGrund == 211 || trennGrund == 15;
-    if (verbunden) {
-      verbindeZustand = 3;
-      snprintf(wlanName, sizeof(wlanName), "%s", neuName);
-      snprintf(wlanPass, sizeof(wlanPass), "%s", neuPass);
-      prefs.putString("wlan", wlanName);
-      prefs.putString("pass", wlanPass);
-      portalZuAb = jetzt + 8000;  // Handy bekommt noch kurz "Verbunden!" zu sehen
-      neuZeichnen = true;
-    } else if (jetzt - verbindeStart > 25000 || (schlimm && jetzt - verbindeStart > 6000)) {
-      verbindeZustand = hintergrundVersuch ? 0 : 2;
+  // Erfolg zaehlt immer, auch wenn die Verbindung erst nach Ablauf der Wartezeit kam.
+  if (portalAktiv && verbunden && neuName[0] && verbindeZustand != 3) {
+    verbindeZustand = 3;
+    snprintf(wlanName, sizeof(wlanName), "%s", neuName);
+    snprintf(wlanPass, sizeof(wlanPass), "%s", neuPass);
+    prefs.putString("wlan", wlanName);
+    prefs.putString("pass", wlanPass);
+    logEintrag("Verbunden mit %s, gespeichert", wlanName);
+    hintergrundVersuch = false;
+    portalZuAb = jetzt + 8000;  // Handy bekommt noch kurz "Verbunden!" zu sehen
+    neuZeichnen = true;
+  } else if (portalAktiv && verbindeZustand == 1) {
+    bool schlimm = trennGrund == 201 || trennGrund == 202 || trennGrund == 210 || trennGrund == 211 ||
+                   trennGrund == 15 || trennGrund == 204;
+    unsigned long dauer = millis() - verbindeStart;  // millis() statt "jetzt": der Versuch kann erst nach "jetzt" gestartet sein
+    if (dauer > 45000 || (schlimm && dauer > 15000)) {
       merkeFehlerText(verbindeText, sizeof(verbindeText), true);
+      logEintrag("Fehlgeschlagen: %d %s", trennGrund, grundText(trennGrund));
       WiFi.disconnect(false, false);
+      verbindeZustand = hintergrundVersuch ? 0 : 2;
+      if (hintergrundVersuch) neuName[0] = 0;
       hintergrundVersuch = false;
-      Serial.printf("Verbindung fehlgeschlagen, Grund %d\n", trennGrund);
       neuZeichnen = true;
     }
   }
-  if (portalAktiv && verbindeZustand == 3 && jetzt > portalZuAb) { schliessePortal(); neuZeichnen = true; }
+  if (portalAktiv && verbindeZustand == 3 && (long)(millis() - portalZuAb) > 0) { schliessePortal(); neuZeichnen = true; }
 
   // ---- Einrichtung: WLAN-Liste aktuell halten, gespeichertes WLAN ab und zu probieren ----
   if (portalAktiv && verbindeZustand != 1) {
@@ -602,7 +815,7 @@ void loop() {
   if (!portalAktiv && wlanName[0]) {
     if (verbunden) ohneWlanSeit = 0;
     else if (ohneWlanSeit == 0) ohneWlanSeit = jetzt;
-    else if (jetzt - ohneWlanSeit > 120000) { ohneWlanSeit = 0; startePortal(true); neuZeichnen = true; }
+    else if (jetzt - ohneWlanSeit > 120000) { ohneWlanSeit = 0; logEintrag("%s 2 Min. nicht erreichbar", wlanName); startePortal(true); neuZeichnen = true; }
   }
 
   // ---- WLAN verbunden ----
@@ -650,7 +863,7 @@ void loop() {
 
   // ---- Touch ----
   int r = pruefeTouch(jetzt);
-  if (r == 1 || r == -1) { seite = (seite + r + SEITEN) % SEITEN; infoBestaetigen = false; neuZeichnen = true; }
+  if (r == 1 || r == -1) { seite = (seite + r + SEITEN) % SEITEN; infoBestaetigen = false; protokollVoll = false; neuZeichnen = true; }
   if (r == 2) neuZeichnen = true;
   if (infoBestaetigen && jetzt - infoTippZeit > 4000) { infoBestaetigen = false; if (seite == S_INFO) neuZeichnen = true; }
 
@@ -659,6 +872,7 @@ void loop() {
   if (gedrueckt && !tasteAlt) { tasteStart = jetzt; sehrLangErledigt = false; }
   if (gedrueckt && !sehrLangErledigt && jetzt - tasteStart >= 6000) {
     sehrLangErledigt = true;
+    logEintrag("BOOT 6 s: WLAN neu einrichten");
     startePortal(true);
     neuZeichnen = true;
   }
@@ -672,6 +886,7 @@ void loop() {
       neuZeichnen = true;
     } else if (d >= 40) {
       seite = (seite + 1) % SEITEN;
+      protokollVoll = false;
       neuZeichnen = true;
     }
   }
@@ -694,15 +909,20 @@ void loop() {
     speichereTag(gutCm);
   }
 
-  // ---- Bildschirm ----
+  // ---- Bildschirm: immer die ganze Seite im Speicher malen und in einem Rutsch zeigen ----
+  static int gezeigtCm = -999;
+  int cmJetzt = gutCm >= 0 ? (int)(gutCm + 0.5f) : -999;
+  if (seite == S_FUELL && (cmJetzt != gezeigtCm || status != alterStatus)) neuZeichnen = true;
+  if (seite == S_STATISTIK && cmJetzt != gezeigtCm) neuZeichnen = true;
+  if (seite == S_VERLAUF && histNeu) neuZeichnen = true;
   if (neuZeichnen) {
-    seiteZeichnen(status);
-  } else {
-    if (seite == S_FUELL) {
-      if (neueWerte && gutCm >= 0) zeichneWerte(gutCm);
-      if (status != alterStatus) zeichneStatus(status);
-    }
-    if (seite == S_VERLAUF && histNeu) zeichneVerlauf();
+    zeigeSeite(status);
+    gezeigtCm = cmJetzt;
+  }
+  if (status != alterStatus) {
+    if (status == 1 && alterStatus != 1) logEintrag("Sensor: Funk ok");
+    if (status == 2) logEintrag("Sensor: kein Echo");
+    if (status == 3) logEintrag("Sensor: Funk weg");
   }
   alterStatus = status;
   delay(5);

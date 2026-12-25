@@ -4,12 +4,55 @@
 #pragma once
 #include "schrift.h"
 
+// ---------------- Leinwand ----------------
+// Es wird nicht direkt auf den Bildschirm gemalt, sondern erst in einen
+// Speicher-Streifen (320 x 120 Pixel). Ist der fertig, kommt er in einem
+// Rutsch aufs Display. So sieht man keine Streifen beim Aufbau.
+class Leinwand {
+ public:
+  uint16_t *buf = nullptr;
+  int y0 = 0, h = 240;  // welcher Teil des Bildschirms gerade im Speicher liegt
+  uint16_t color565(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
+  inline void drawPixel(int x, int y, uint16_t c) {
+    y -= y0;
+    if ((unsigned)x < 320u && (unsigned)y < (unsigned)h) buf[y * 320 + x] = c;
+  }
+  inline uint16_t getPixel(int x, int y) {
+    y -= y0;
+    if ((unsigned)x < 320u && (unsigned)y < (unsigned)h) return buf[y * 320 + x];
+    return 0;
+  }
+  void fillRect(int x, int y, int w, int hh, uint16_t c) {
+    int xa = x < 0 ? 0 : x, xb = x + w > 320 ? 320 : x + w;
+    int ya = y < y0 ? y0 : y, yb = y + hh > y0 + h ? y0 + h : y + hh;
+    for (int yy = ya; yy < yb; yy++) {
+      uint16_t *p = buf + (yy - y0) * 320;
+      for (int xx = xa; xx < xb; xx++) p[xx] = c;
+    }
+  }
+  void fillScreen(uint16_t c) { for (int i = 0; i < 320 * h; i++) buf[i] = c; }
+  void drawFastHLine(int x, int y, int w, uint16_t c) { fillRect(x, y, w, 1, c); }
+  void drawFastVLine(int x, int y, int hh, uint16_t c) { fillRect(x, y, 1, hh, c); }
+  void draw16bitRGBBitmap(int x, int y, const uint16_t *b, int w, int hh) {
+    for (int j = 0; j < hh; j++) {
+      int yy = y + j - y0;
+      if ((unsigned)yy >= (unsigned)h) continue;
+      for (int i = 0; i < w; i++) {
+        int xx = x + i;
+        if ((unsigned)xx < 320u) buf[yy * 320 + xx] = b[j * w + i];
+      }
+    }
+  }
+};
+Leinwand lw;
+Leinwand *gfx = &lw;
+
 // ---------------- Zustand, den die Seiten anzeigen ----------------
 const int HIST_MAX = 56;                              // 7 Tage, alle 3 Stunden
 const unsigned long HIST_INTERVALL_MS = 10800000UL;
 const int TAGE_MAX = 400;
 const int SEITEN = 5;
-enum { S_FUELL = 0, S_VERLAUF, S_STATISTIK, S_WETTER, S_INFO };
+enum { S_FUELL = 0, S_VERLAUF, S_STATISTIK, S_WETTER, S_INFO };  // S_INFO = Einstellungen
 
 const float ABSTAND_LEER_CM = 100.0;
 const float ABSTAND_VOLL_CM = 25.0;
@@ -47,10 +90,21 @@ char ipText[20] = "";
 char setupPass[16] = "";
 char updateText[40] = "noch nicht geprüft";
 bool infoBestaetigen = false;
+bool protokollVoll = false;   // Protokoll-Kachel angetippt: ganze Liste zeigen
+char meldung1[40] = "", meldung2[48] = "";  // grosse Meldung (z. B. beim Update)
 int verbindeZustand = 0;      // 0 nichts, 1 verbinde gerade, 2 Fehler, 3 geklappt
 char verbindeText[64] = "";
 extern const int FW_VERSION;
+
+// Fehlerprotokoll: die letzten 40 Ereignisse (neuestes zuletzt)
+const int LOG_MAX = 40, LOG_LEN = 60;
+char logZeilen[LOG_MAX][LOG_LEN];
+int logAnzahl = 0, logStart = 0;
+const char *logZeile(int i) { return logZeilen[(logStart + i) % LOG_MAX]; }  // i = 0 aelteste
 extern const char *SETUP_WLAN;
+
+bool istFehlerZeile(const char *l);
+void textGekuerzt(int x, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg);
 
 // ---------------- Rechnen ----------------
 float prozentVon(float cm) {
@@ -356,12 +410,12 @@ void zeichneSeiteFuell(int status) {
 // =====================================================================
 const int KW = 236, KH = 116;          // Größe des Diagramms
 const int KX = 56, KY = 54;            // Position auf dem Bildschirm
-static uint16_t kurvenPuffer[KW * KH];
 
+// Pixel im Diagramm mit dem vorhandenen Hintergrund mischen
 inline void kpMisch(int x, int y, uint16_t farbe, int a) {
   if (x < 0 || y < 0 || x >= KW || y >= KH || a <= 0) return;
-  uint16_t &p = kurvenPuffer[y * KW + x];
-  p = mische(farbe, p, a > 255 ? 255 : a);
+  int sx = KX + x, sy = KY + y;
+  gfx->drawPixel(sx, sy, mische(farbe, gfx->getPixel(sx, sy), a > 255 ? 255 : a));
 }
 
 float kurveY(int i) { return (KH - 6) - hist[i] * (KH - 12) / 100.0f; }  // Prozent -> Pixel
@@ -377,7 +431,7 @@ void zeichneVerlauf() {
   }
 
   // 1. Hintergrund und Hilfslinien
-  for (int i = 0; i < KW * KH; i++) kurvenPuffer[i] = cKarte;
+  gfx->fillRect(KX, KY, KW, KH, cKarte);
   const int stufen[3] = { 100, 50, 0 };
   for (int s = 0; s < 3; s++) {
     int y = (int)((KH - 6) - stufen[s] * (KH - 12) / 100.0f + 0.5f);
@@ -454,7 +508,6 @@ void zeichneVerlauf() {
         kpMisch((int)cx + x, (int)cy + y, lf, (int)((4.2f - d) * 255));
       }
   }
-  gfx->draw16bitRGBBitmap(KX, KY, kurvenPuffer, KW, KH);
 
   // 5. Beschriftung
   for (int s = 0; s < 3; s++) {
@@ -627,37 +680,78 @@ void zeichneInfo() {
     snprintf(z, sizeof(z), "Ohne QR:  Passwort  %s", setupPass);
     textMitte(160, 212, F_KLEIN, cText2, z);
   } else {
-    karteMitTitel("Info");
+    karteMitTitel("Einstellungen");
+    snprintf(z, sizeof(z), "v%d · %s", FW_VERSION, updateText);
+    textRechts(296, 36, F_KLEIN, cText2, z);
+    // WLAN und Ort
     snprintf(z, sizeof(z), "WLAN  %s", wlanName[0] ? wlanName : "–");
-    text(24, 64, F_KLEIN, cText, z);
-    text(24, 86, F_KLEIN, wlanVerbunden ? cGruen : cOrange, wlanVerbunden ? ipText : "nicht verbunden");
-    snprintf(z, sizeof(z), "Ort  %s", ortName[0] ? ortName : "–");
-    text(24, 108, F_KLEIN, cText, z);
-    snprintf(z, sizeof(z), "Version %d  ·  %s", FW_VERSION, updateText);
-    text(24, 130, F_KLEIN, cText2, z);
+    textGekuerzt(24, 62, F_KLEIN, cText, z, 272, cKarte);
+    if (wlanVerbunden) snprintf(z, sizeof(z), "verbunden  ·  %s", ipText);
+    else snprintf(z, sizeof(z), "nicht verbunden");
+    text(24, 82, F_KLEIN, wlanVerbunden ? cGruen : cOrange, z);
     const char *m = modus == 0 ? "Auto" : (modus == 1 ? "Hell" : "Dunkel");
-    snprintf(z, sizeof(z), "Anzeige  %s", m);
-    text(24, 150, F_KLEIN, cText2, z);
-    if (wlanVerbunden) {
-      snprintf(z, sizeof(z), "http://%s/", ipText);
-      zeichneQr(z, 214, 44, 3);
-    }
+    snprintf(z, sizeof(z), "Ort  %s  ·  Anzeige %s", ortName[0] ? ortName : "–", m);
+    textGekuerzt(24, 102, F_KLEIN, cText2, z, 272, cKarte);
+    // Knopf
     uint16_t knopf = infoBestaetigen ? cOrange : cSpur;
-    rundRechteck(24, 164, 272, 40, 12, knopf, cKarte);
-    textMitte(160, 190, F_KLEIN, infoBestaetigen ? cWeiss : cText,
+    rundRechteck(24, 112, 272, 32, 10, knopf, cKarte);
+    textMitte(160, 133, F_KLEIN, infoBestaetigen ? cWeiss : cText,
               infoBestaetigen ? "Nochmal tippen = neu einrichten" : "WLAN neu einrichten", knopf);
+    // Protokoll-Kachel: die letzten drei Ereignisse
+    rundRechteck(24, 150, 272, 68, 10, cSpur, cKarte);
+    text(34, 167, F_KLEIN, cText2, "Protokoll", cSpur);
+    textRechts(286, 167, F_KLEIN, cText2, "antippen", cSpur);
+    int y = 186;
+    for (int i = logAnzahl - 1; i >= 0 && i >= logAnzahl - 2; i--, y += 19) {
+      const char *l = logZeile(i);
+      textGekuerzt(34, y, F_KLEIN, istFehlerZeile(l) ? cOrange : cText, l, 252, cSpur);
+    }
   }
   zeichnePunkte();
 }
 
-void meldung(const char *zeile1, const char *zeile2) {
+// Text, der zu lang ist, hinten mit "…" abschneiden
+void textGekuerzt(int x, int y, const AAFont &f, uint16_t farbe, const char *s, int maxB, uint16_t bg) {
+  char b[LOG_LEN + 4];
+  snprintf(b, sizeof(b), "%s", s);
+  if (textBreite(f, b) <= maxB) { text(x, y, f, farbe, b, bg); return; }
+  int n = strlen(b);
+  while (n > 0) {
+    n--;
+    while (n > 0 && (b[n] & 0xC0) == 0x80) n--;  // nicht mitten in einem Umlaut schneiden
+    b[n] = 0;
+    char t[LOG_LEN + 8];
+    snprintf(t, sizeof(t), "%s…", b);
+    if (textBreite(f, t) <= maxB) { text(x, y, f, farbe, t, bg); return; }
+  }
+}
+
+bool istFehlerZeile(const char *l) {
+  return strstr(l, "Fehler") || strstr(l, "fehlgeschlagen") || strstr(l, "falsch") || strstr(l, "nicht");
+}
+
+// Ganze Liste (nach Antippen der Protokoll-Kachel)
+void zeichneProtokollVoll() {
+  karteMitTitel("Protokoll");
+  textRechts(296, 36, F_KLEIN, cText2, "Tippen = zurück");
+  if (logAnzahl == 0) { text(24, 70, F_KLEIN, cText2, "Noch nichts passiert"); return; }
+  int y = 62;
+  for (int i = logAnzahl - 1; i >= 0 && y <= 212; i--, y += 19) {
+    const char *l = logZeile(i);
+    textGekuerzt(24, y, F_KLEIN, istFehlerZeile(l) ? cOrange : (i == logAnzahl - 1 ? cText : cText2), l, 272, cKarte);
+  }
+}
+
+void zeichneMeldung() {
   gfx->fillScreen(cBg);
   rundRechteck(10, 70, 300, 100, 18, cKarte, cBg);
-  text(24, 108, F_MITTEL, cText, zeile1);
-  text(24, 140, F_KLEIN, cText2, zeile2);
+  text(24, 108, F_MITTEL, cText, meldung1);
+  text(24, 140, F_KLEIN, cText2, meldung2);
 }
 
 void seiteZeichnen(int status) {
+  if (meldung1[0]) { zeichneMeldung(); return; }
+  if (seite == S_INFO && protokollVoll && !portalAktiv) { zeichneProtokollVoll(); zeichnePunkte(); return; }
   if (seite == S_FUELL) zeichneSeiteFuell(status);
   else if (seite == S_VERLAUF) zeichneVerlauf();
   else if (seite == S_STATISTIK) zeichneStatistik();
